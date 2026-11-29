@@ -1,3 +1,4 @@
+use crate::downloader::{INDEX_FILE_NAME, META_DIR_NAME};
 use axum::{
     body::Body,
     extract::{Path as AxumPath, Query, State},
@@ -11,7 +12,7 @@ use futures_util::stream::StreamExt;
 use regex::Regex;
 use reqwest::Client;
 use serde::Deserialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
@@ -745,12 +746,90 @@ async fn handle_raw(
     builder.body(Body::from_stream(byte_stream)).unwrap()
 }
 
-fn find_local_audio_file(dir: &std::path::Path, stem: &str) -> Option<(PathBuf, &'static str)> {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProxyIndexEntry {
+    video_id: String,
+    file_name: String,
+    #[serde(default)]
+    file_path: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    cover_file: Option<String>,
+}
+
+fn mime_for_audio_path(path: &Path, hint: Option<&str>) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") | Some("mp4") => "audio/mp4",
+        Some("webm") => "audio/webm",
+        Some("opus") | Some("ogg") => "audio/ogg",
+        Some("aac") => "audio/aac",
+        _ => match hint.unwrap_or("") {
+            "audio/mpeg" | "audio/mp3" => "audio/mpeg",
+            "audio/mp4" => "audio/mp4",
+            "audio/webm" => "audio/webm",
+            "audio/ogg" => "audio/ogg",
+            "audio/aac" => "audio/aac",
+            _ => "application/octet-stream",
+        },
+    }
+}
+
+fn mime_for_image_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        _ => "image/jpeg",
+    }
+}
+
+async fn read_proxy_index_entry(dir: &Path, video_id: &str) -> Option<ProxyIndexEntry> {
+    let meta_idx = dir.join(META_DIR_NAME).join(INDEX_FILE_NAME);
+    let legacy_idx = dir.join(INDEX_FILE_NAME);
+    let raw = if meta_idx.is_file() {
+        tokio::fs::read_to_string(&meta_idx).await.ok()
+    } else if legacy_idx.is_file() {
+        tokio::fs::read_to_string(&legacy_idx).await.ok()
+    } else {
+        None
+    }?;
+    let list: Vec<ProxyIndexEntry> = serde_json::from_str(&raw).ok()?;
+    list.into_iter().find(|e| e.video_id == video_id)
+}
+
+async fn resolve_local_audio_from_index(dir: &Path, video_id: &str) -> Option<(PathBuf, &'static str)> {
+    let entry = read_proxy_index_entry(dir, video_id).await?;
+    let rel_path = dir.join(&entry.file_name);
+    if rel_path.is_file() {
+        let mime = mime_for_audio_path(&rel_path, entry.mime_type.as_deref());
+        return Some((rel_path, mime));
+    }
+    if let Some(ref abs) = entry.file_path {
+        let abs_path = PathBuf::from(abs);
+        if abs_path.is_file() {
+            let mime = mime_for_audio_path(&abs_path, entry.mime_type.as_deref());
+            return Some((abs_path, mime));
+        }
+    }
+    None
+}
+
+fn find_local_audio_file(dir: &Path, stem: &str) -> Option<(PathBuf, &'static str)> {
     const AUDIO_CANDIDATES: [(&str, &str); 7] = [
+        ("mp3", "audio/mpeg"),
         ("m4a", "audio/mp4"),
         ("webm", "audio/webm"),
         ("opus", "audio/ogg"),
-        ("mp3", "audio/mpeg"),
         ("mp4", "audio/mp4"),
         ("aac", "audio/aac"),
         ("ogg", "audio/ogg"),
@@ -786,7 +865,11 @@ async fn handle_local_audio(
     };
 
     let dir = state.downloads_dir.read().await.clone();
-    let Some((file_path, content_type)) = find_local_audio_file(&dir, &stem) else {
+    let resolved = match resolve_local_audio_from_index(&dir, &decoded).await {
+        Some(found) => Some(found),
+        None => find_local_audio_file(&dir, &stem),
+    };
+    let Some((file_path, content_type)) = resolved else {
         return cors_builder(StatusCode::NOT_FOUND)
             .body(Body::from("Local track not found"))
             .unwrap();
@@ -936,16 +1019,34 @@ async fn handle_local_cover(
     };
 
     let dir = state.downloads_dir.read().await.clone();
+    if let Some(entry) = read_proxy_index_entry(&dir, &decoded).await {
+        if let Some(ref cf) = entry.cover_file {
+            for candidate in [dir.join(cf), dir.join(META_DIR_NAME).join(cf)] {
+                if candidate.is_file() {
+                    if let Ok(bytes) = tokio::fs::read(&candidate).await {
+                        let mime = mime_for_image_path(&candidate);
+                        return cors_builder(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, mime)
+                            .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                            .header(header::CACHE_CONTROL, "public, max-age=86400")
+                            .body(Body::from(bytes))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
     const COVER_EXTS: [(&str, &str); 3] = [
         ("jpg", "image/jpeg"),
         ("png", "image/png"),
         ("webp", "image/webp"),
     ];
-    for (ext, mime) in COVER_EXTS {
-        let p = dir.join(format!("{stem}.{ext}"));
-        if p.is_file() {
-            match tokio::fs::read(&p).await {
-                Ok(bytes) => {
+    for base_dir in [dir.join(META_DIR_NAME), dir.clone()] {
+        for (ext, mime) in COVER_EXTS {
+            let p = base_dir.join(format!("{stem}.{ext}"));
+            if p.is_file() {
+                if let Ok(bytes) = tokio::fs::read(&p).await {
                     return cors_builder(StatusCode::OK)
                         .header(header::CONTENT_TYPE, mime)
                         .header(header::CONTENT_LENGTH, bytes.len().to_string())
@@ -953,7 +1054,6 @@ async fn handle_local_cover(
                         .body(Body::from(bytes))
                         .unwrap();
                 }
-                Err(_) => break,
             }
         }
     }

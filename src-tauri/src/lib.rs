@@ -106,6 +106,7 @@ async fn run_auto_sync_if_enabled(app: tauri::AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             if cfg!(debug_assertions) {
                 app.handle().plugin(
@@ -118,10 +119,11 @@ pub fn run() {
             let db_path = resolve_and_migrate_db_path(app);
             let db = Arc::new(MochyDatabase::open(&db_path).expect("Failed to open SQLite database"));
 
-            let default_dl_dir = db_path
+            let app_data_dir = db_path
                 .parent()
-                .map(|p| p.join("downloads"))
-                .unwrap_or_else(|| std::env::temp_dir().join("tay_music_downloads"));
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| std::env::temp_dir().join("tay_music_data"));
+            let default_dl_dir = app_data_dir.join("downloads");
             let initial_dl_dir = db
                 .get_setting("downloads_dir")
                 .ok()
@@ -130,7 +132,10 @@ pub fn run() {
                 .filter(|s| !s.is_empty())
                 .map(std::path::PathBuf::from)
                 .unwrap_or(default_dl_dir);
-            let downloader = Arc::new(downloader::DownloadManager::new(initial_dl_dir));
+            let downloader = Arc::new(downloader::DownloadManager::new(
+                initial_dl_dir,
+                app_data_dir,
+            ));
 
             let http_client = Client::builder()
                 .redirect(reqwest::redirect::Policy::limited(6))
@@ -234,6 +239,7 @@ pub fn run() {
             commands::get_local_playback,
             commands::get_storage_info,
             commands::pick_downloads_folder,
+            commands::open_downloads_folder,
             commands::change_downloads_dir,
             commands::export_user_data_backup,
             commands::import_user_data_backup,
@@ -974,15 +980,17 @@ mod tests {
     #[tokio::test]
     async fn test_offline_local_lyrics_read() {
         let dir = std::env::temp_dir().join(format!("tay_lrc_test_{}", db::now_ms()));
+        let app_data = std::env::temp_dir().join(format!("tay_lrc_app_{}", db::now_ms()));
         std::fs::create_dir_all(&dir).unwrap();
+        let meta_dir = downloader::DownloadManager::ensure_meta_dir(&dir).unwrap();
         let lrc_content = "[00:01.50] Never gonna give you up\n[00:05.00] Never gonna let you down\n";
-        std::fs::write(dir.join("dQw4w9WgXcQ.lrc"), lrc_content).unwrap();
+        std::fs::write(meta_dir.join("dQw4w9WgXcQ.lrc"), lrc_content).unwrap();
 
-        let dm = downloader::DownloadManager::new(dir.clone());
+        let dm = downloader::DownloadManager::new(dir.clone(), app_data.clone());
         let raw = dm
             .read_local_lyrics("dQw4w9WgXcQ")
             .await
-            .expect("expected local .lrc content offline");
+            .expect("expected local .lrc content offline from .meta/");
         let parsed = lyrics::LyricsUtils::parse_lyrics(&raw);
 
         assert!(parsed.is_synced);
@@ -993,5 +1001,196 @@ mod tests {
         assert_eq!(parsed.lines[1].text, "Never gonna let you down");
 
         let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn test_mp3_filename_sanitization_and_dedup() {
+        let dir = std::env::temp_dir().join(format!("tay_fname_test_{}", db::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let clean = downloader::DownloadManager::sanitize_filename_component(
+            "  Chúng Ta: Của* Hiện? \"Tại\" <2026>|\\  ",
+        );
+        assert_eq!(clean, "Chúng Ta Của Hiện Tại 2026");
+        assert_eq!(
+            downloader::DownloadManager::sanitize_filename_component("CON"),
+            "CON_"
+        );
+
+        let mut index = std::collections::HashMap::new();
+        let f1 = downloader::DownloadManager::build_unique_mp3_filename(
+            &dir,
+            &index,
+            "vid00000001",
+            "Chúng Ta: Của Hiện Tại",
+            "Sơn Tùng / M-TP",
+        );
+        assert_eq!(f1, "Chúng Ta Của Hiện Tại - Sơn Tùng M-TP.mp3");
+        std::fs::write(dir.join(&f1), b"mp3-1").unwrap();
+        index.insert(
+            "vid00000001".to_string(),
+            downloader::StoredDownloadEntry {
+                video_id: "vid00000001".to_string(),
+                title: "Chúng Ta: Của Hiện Tại".to_string(),
+                artist: "Sơn Tùng / M-TP".to_string(),
+                duration: Some(302),
+                file_name: f1.clone(),
+                file_path: Some(dir.join(&f1).to_string_lossy().to_string()),
+                mime_type: "audio/mpeg".to_string(),
+                cover_file: None,
+                lyrics_file: None,
+                file_size: 5,
+                downloaded_at: 100,
+                source_thumbnail: None,
+            },
+        );
+
+        // Same video_id re-download reuses its own filename
+        let f1_again = downloader::DownloadManager::build_unique_mp3_filename(
+            &dir,
+            &index,
+            "vid00000001",
+            "Chúng Ta: Của Hiện Tại",
+            "Sơn Tùng / M-TP",
+        );
+        assert_eq!(f1_again, f1);
+
+        // Different video_id with same title/artist gets (1)
+        let f2 = downloader::DownloadManager::build_unique_mp3_filename(
+            &dir,
+            &index,
+            "vid00000002",
+            "Chúng Ta: Của Hiện Tại",
+            "Sơn Tùng / M-TP",
+        );
+        assert_eq!(f2, "Chúng Ta Của Hiện Tại - Sơn Tùng M-TP (1).mp3");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_local_proxy_mp3_index_and_meta_layout() {
+        let dir = std::env::temp_dir().join(format!("tay_mp3_proxy_{}", db::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta_dir = downloader::DownloadManager::ensure_meta_dir(&dir).unwrap();
+
+        let mp3_name = "Lạc Trôi - Sơn Tùng M-TP.mp3";
+        let sample_bytes: Vec<u8> = (0..=255u8).cycle().take(4096).collect();
+        std::fs::write(dir.join(mp3_name), &sample_bytes).unwrap();
+        std::fs::write(meta_dir.join("dQw4w9WgXcQ.jpg"), vec![0xFFu8; 700]).unwrap();
+        std::fs::write(meta_dir.join("dQw4w9WgXcQ.lrc"), "[00:01.00] Lạc trôi").unwrap();
+
+        let mut index = std::collections::HashMap::new();
+        index.insert(
+            "dQw4w9WgXcQ".to_string(),
+            downloader::StoredDownloadEntry {
+                video_id: "dQw4w9WgXcQ".to_string(),
+                title: "Lạc Trôi".to_string(),
+                artist: "Sơn Tùng M-TP".to_string(),
+                duration: Some(233),
+                file_name: mp3_name.to_string(),
+                file_path: Some(dir.join(mp3_name).to_string_lossy().to_string()),
+                mime_type: "audio/mpeg".to_string(),
+                cover_file: Some(".meta/dQw4w9WgXcQ.jpg".to_string()),
+                lyrics_file: Some(".meta/dQw4w9WgXcQ.lrc".to_string()),
+                file_size: 4096,
+                downloaded_at: 100,
+                source_thumbnail: None,
+            },
+        );
+        downloader::DownloadManager::write_index_to_disk(&dir, &index).unwrap();
+
+        let dir_handle = Arc::new(tokio::sync::RwLock::new(dir.clone()));
+        let client = Client::new();
+        let proxy = LocalStreamProxy::start_with_downloads(client.clone(), dir_handle)
+            .await
+            .expect("start proxy");
+
+        let res = client
+            .get(proxy.get_local_audio_url("dQw4w9WgXcQ"))
+            .header("Range", "bytes=0-1023")
+            .send()
+            .await
+            .expect("fetch mp3 range");
+        assert_eq!(res.status().as_u16(), 206);
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("audio/mpeg")
+        );
+        let chunk = res.bytes().await.unwrap();
+        assert_eq!(chunk.len(), 1024);
+        assert_eq!(&chunk[..], &sample_bytes[0..1024]);
+
+        let cov_res = client
+            .get(proxy.get_local_cover_url("dQw4w9WgXcQ"))
+            .send()
+            .await
+            .expect("fetch meta cover");
+        assert_eq!(cov_res.status().as_u16(), 200);
+        assert_eq!(cov_res.bytes().await.unwrap().len(), 700);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_change_downloads_dir_migrates_mp3_and_meta() {
+        let now = db::now_ms();
+        let dir_a = std::env::temp_dir().join(format!("tay_mig_a_{now}"));
+        let dir_b = std::env::temp_dir().join(format!("tay_mig_b_{now}"));
+        let app_data = std::env::temp_dir().join(format!("tay_mig_app_{now}"));
+        let db_path = app_data.join("test.db");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&app_data).unwrap();
+        let meta_a = downloader::DownloadManager::ensure_meta_dir(&dir_a).unwrap();
+
+        let mp3_name = "Bài Ca - Ca Sĩ.mp3";
+        std::fs::write(dir_a.join(mp3_name), b"mp3-bytes-123456").unwrap();
+        std::fs::write(meta_a.join("abc123def45.jpg"), b"jpg-bytes").unwrap();
+        std::fs::write(meta_a.join("abc123def45.lrc"), "[00:02.00] Xin chao").unwrap();
+
+        let mut index = std::collections::HashMap::new();
+        index.insert(
+            "abc123def45".to_string(),
+            downloader::StoredDownloadEntry {
+                video_id: "abc123def45".to_string(),
+                title: "Bài Ca".to_string(),
+                artist: "Ca Sĩ".to_string(),
+                duration: Some(120),
+                file_name: mp3_name.to_string(),
+                file_path: Some(dir_a.join(mp3_name).to_string_lossy().to_string()),
+                mime_type: "audio/mpeg".to_string(),
+                cover_file: Some(".meta/abc123def45.jpg".to_string()),
+                lyrics_file: Some(".meta/abc123def45.lrc".to_string()),
+                file_size: 16,
+                downloaded_at: 200,
+                source_thumbnail: None,
+            },
+        );
+        downloader::DownloadManager::write_index_to_disk(&dir_a, &index).unwrap();
+
+        let dm = downloader::DownloadManager::new(dir_a.clone(), app_data.clone());
+        let db = MochyDatabase::open(&db_path).unwrap();
+        let info = dm
+            .change_downloads_dir(&db, dir_b.clone(), true)
+            .await
+            .expect("migrate dir");
+
+        assert_eq!(info.track_count, 1);
+        assert!(!dir_a.join(mp3_name).exists());
+        assert!(dir_b.join(mp3_name).is_file());
+        assert!(dir_b.join(".meta").join("abc123def45.jpg").is_file());
+        assert!(dir_b.join(".meta").join("abc123def45.lrc").is_file());
+        assert!(dir_b.join(".meta").join("downloads_index.json").is_file());
+
+        let lrc = dm.read_local_lyrics("abc123def45").await.expect("lyrics after migration");
+        assert!(lrc.contains("Xin chao"));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+        let _ = std::fs::remove_dir_all(&app_data);
     }
 }

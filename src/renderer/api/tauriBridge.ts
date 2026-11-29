@@ -203,6 +203,7 @@ export const tauriMochyApi: MochyApi = {
   },
   getStorageInfo: () => invoke("get_storage_info"),
   pickDownloadsFolder: () => invoke("pick_downloads_folder"),
+  openDownloadsFolder: () => invoke("open_downloads_folder"),
   changeDownloadsDir: (newDir: string, migrateExisting: boolean) =>
     invoke("change_downloads_dir", { newDir, migrateExisting }),
   exportUserDataBackup: (frontendSettings?: Record<string, any> | null) =>

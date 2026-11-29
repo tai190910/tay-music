@@ -13,6 +13,7 @@ import {
   X,
   ChevronRight,
   ArrowDownToLine,
+  FolderOpen,
 } from "lucide-react";
 import { isValidTrackId, type Song, type Playlist, type HistoryItem } from "../types.ts";
 import { SongRow } from "../components/SongRow.tsx";
@@ -44,7 +45,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onActiveTabChange,
   sidebarExpanded = false,
 }) => {
-  const { playSong, lastSwitchedVersion, downloadedMap } = usePlayer();
+  const { playSong, lastSwitchedVersion, downloadedMap, showInfoToast } = usePlayer();
   const [activeTab, setActiveTab] = useState<LibraryTab>(initialTab);
   const [likedSongs, setLikedSongs] = useState<Song[]>([]);
   const [historyItems, setHistoryItems] = useState<HistoryItem[]>([]);
@@ -97,6 +98,15 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         await window.mochyApi.clearHistory();
         setHistoryItems([]);
       }
+    }
+  };
+
+  const handleOpenMp3Folder = async () => {
+    try {
+      await window.mochyApi?.openDownloadsFolder?.();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err?.message || "Không thể mở thư mục MP3";
+      showInfoToast(msg);
     }
   };
 
@@ -554,23 +564,38 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       {/* TAB: DOWNLOADED (OFFLINE) */}
       {activeTab === "downloaded" && (
         <div className="space-y-4">
-          {filteredDownloaded.length > 0 && (
-            <div className="flex items-center justify-between bg-white/[0.05] border border-white/[0.08] p-4 rounded-2xl">
-              <div className="flex items-center gap-3">
-                <button
-                  type="button"
-                  onClick={() => playSong(filteredDownloaded[0], filteredDownloaded, null)}
-                  className="px-4 py-2 rounded-full bg-white text-black hover:bg-white/90 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
-                >
-                  <Play className="w-3.5 h-3.5 fill-black" />
-                  <span>Phát tất cả</span>
-                </button>
-                <span className="text-xs text-emerald-300/85 font-medium">
-                  {filteredDownloaded.length} bài hát Offline • {totalDownloadedMb} MB (phát không cần mạng)
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-white/[0.05] border border-white/[0.08] p-4 rounded-2xl">
+            <div className="flex flex-wrap items-center gap-3">
+              {filteredDownloaded.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => playSong(filteredDownloaded[0], filteredDownloaded, null)}
+                    className="px-4 py-2 rounded-full bg-white text-black hover:bg-white/90 text-xs font-semibold flex items-center gap-1.5 transition-all cursor-pointer"
+                  >
+                    <Play className="w-3.5 h-3.5 fill-black" />
+                    <span>Phát tất cả</span>
+                  </button>
+                  <span className="text-xs text-emerald-300/85 font-medium">
+                    {filteredDownloaded.length} bài hát Offline • {totalDownloadedMb} MB (MP3 320kbps • phát không cần mạng)
+                  </span>
+                </>
+              ) : (
+                <span className="text-xs text-white/65 font-medium">
+                  Kho nhạc MP3 Offline (320kbps • sẵn sàng copy USB)
                 </span>
-              </div>
+              )}
             </div>
-          )}
+
+            <button
+              type="button"
+              onClick={handleOpenMp3Folder}
+              className="min-h-[40px] px-4 py-2 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 text-xs font-semibold flex items-center gap-2 transition-all cursor-pointer shrink-0 shadow-sm"
+            >
+              <FolderOpen className="w-4 h-4" />
+              <span>Mở thư mục MP3 (Copy USB)</span>
+            </button>
+          </div>
 
           {filteredDownloaded.length === 0 ? (
             <div className="text-center py-20 text-white/45">

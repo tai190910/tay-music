@@ -4,23 +4,32 @@ use crate::lyrics::LyricsHelper;
 use crate::models::{DownloadProgressEvent, DownloadedTrack, LyricsResult, PlaybackData, StorageInfo};
 use crate::proxy::{safe_track_stem, with_rn_param, LocalStreamProxy};
 use crate::soundcloud;
-use regex::Regex;
+use futures_util::StreamExt;
 use reqwest::{header, Client};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{RwLock, Semaphore};
 use tokio::time::{sleep, Duration};
 use url::Url;
 
+pub const META_DIR_NAME: &str = ".meta";
 pub const INDEX_FILE_NAME: &str = "downloads_index.json";
 const MAX_CONCURRENT_DOWNLOADS: usize = 2;
 const CHUNK_SIZE: u64 = 512 * 1024; // 512 KB
+
+const FFMPEG_DOWNLOAD_URLS: [&str; 2] = [
+    "https://github.com/ffbinaries/ffbinaries-prebuilt/releases/download/v6.1/ffmpeg-6.1-win-64.zip",
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
+];
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,6 +40,8 @@ pub struct StoredDownloadEntry {
     #[serde(default)]
     pub duration: Option<i64>,
     pub file_name: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
     pub mime_type: String,
     #[serde(default)]
     pub cover_file: Option<String>,
@@ -57,22 +68,26 @@ impl Drop for ActiveCancelGuard {
 
 pub struct DownloadManager {
     downloads_dir: Arc<RwLock<PathBuf>>,
+    app_data_dir: PathBuf,
     index: Arc<RwLock<HashMap<String, StoredDownloadEntry>>>,
     semaphore: Arc<Semaphore>,
     cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    ffmpeg_install_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl DownloadManager {
-    pub fn new(initial_dir: PathBuf) -> Self {
+    pub fn new(initial_dir: PathBuf, app_data_dir: PathBuf) -> Self {
         if !initial_dir.exists() {
             let _ = std::fs::create_dir_all(&initial_dir);
         }
         let initial_index = Self::load_index_from_disk(&initial_dir);
         Self {
             downloads_dir: Arc::new(RwLock::new(initial_dir)),
+            app_data_dir,
             index: Arc::new(RwLock::new(initial_index)),
             semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_DOWNLOADS)),
             cancel_flags: Arc::new(Mutex::new(HashMap::new())),
+            ffmpeg_install_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -80,9 +95,200 @@ impl DownloadManager {
         self.downloads_dir.clone()
     }
 
+    /// Create `.meta/` inside `downloads_dir` and mark it hidden on Windows
+    /// so users see only clean `.mp3` files in Windows Explorer.
+    pub fn ensure_meta_dir(downloads_dir: &Path) -> Result<PathBuf, String> {
+        let meta_dir = downloads_dir.join(META_DIR_NAME);
+        if !meta_dir.exists() {
+            std::fs::create_dir_all(&meta_dir).map_err(|e| e.to_string())?;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            use windows::core::PCWSTR;
+            use windows::Win32::Storage::FileSystem::{
+                GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
+                FILE_FLAGS_AND_ATTRIBUTES, INVALID_FILE_ATTRIBUTES,
+            };
+
+            let wide: Vec<u16> = meta_dir
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            unsafe {
+                let attrs = GetFileAttributesW(PCWSTR(wide.as_ptr()));
+                if attrs == INVALID_FILE_ATTRIBUTES {
+                    let _ = SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_ATTRIBUTE_HIDDEN);
+                } else if (attrs & FILE_ATTRIBUTE_HIDDEN.0) == 0 {
+                    let _ = SetFileAttributesW(
+                        PCWSTR(wide.as_ptr()),
+                        FILE_FLAGS_AND_ATTRIBUTES(attrs | FILE_ATTRIBUTE_HIDDEN.0),
+                    );
+                }
+            }
+        }
+        Ok(meta_dir)
+    }
+
+    pub fn sanitize_filename_component(input: &str) -> String {
+        let mut cleaned = String::with_capacity(input.len());
+        let mut last_space = true;
+        for ch in input.chars() {
+            let replaced = match ch {
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+                c if (c as u32) < 0x20 || c == '\x7f' => ' ',
+                c if c.is_whitespace() => ' ',
+                c => c,
+            };
+            if replaced == ' ' {
+                if !last_space {
+                    cleaned.push(' ');
+                    last_space = true;
+                }
+            } else {
+                cleaned.push(replaced);
+                last_space = false;
+            }
+        }
+        let mut trimmed = cleaned
+            .trim_matches(|c: char| c == ' ' || c == '.')
+            .to_string();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        let upper = trimmed.to_ascii_uppercase();
+        let is_reserved = matches!(
+            upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        );
+        if is_reserved {
+            trimmed.push('_');
+        }
+        trimmed
+    }
+
+    pub fn build_unique_mp3_filename(
+        dir: &Path,
+        index: &HashMap<String, StoredDownloadEntry>,
+        video_id: &str,
+        title: &str,
+        artist: &str,
+    ) -> String {
+        let clean_title = Self::sanitize_filename_component(title);
+        let clean_artist = Self::sanitize_filename_component(artist);
+        let ignore_artist = clean_artist.is_empty()
+            || clean_artist.eq_ignore_ascii_case("Nghệ sĩ chưa rõ")
+            || clean_artist.eq_ignore_ascii_case("Unknown")
+            || clean_artist.eq_ignore_ascii_case("Unknown Artist");
+
+        let raw_base = if !clean_title.is_empty() && !ignore_artist {
+            format!("{clean_title} - {clean_artist}")
+        } else if !clean_title.is_empty() {
+            clean_title
+        } else if !ignore_artist {
+            clean_artist
+        } else {
+            safe_track_stem(video_id).unwrap_or_else(|| "Tay Music Track".to_string())
+        };
+
+        let mut base: String = raw_base.chars().take(140).collect();
+        base = base
+            .trim_matches(|c: char| c == ' ' || c == '.')
+            .to_string();
+        if base.is_empty() {
+            base = safe_track_stem(video_id).unwrap_or_else(|| "Tay Music Track".to_string());
+        }
+
+        let current_owned = index.get(video_id).map(|e| e.file_name.as_str());
+        let is_taken = |candidate: &str| -> bool {
+            for (other_vid, entry) in index {
+                if other_vid != video_id && entry.file_name.eq_ignore_ascii_case(candidate) {
+                    return true;
+                }
+            }
+            if dir.join(candidate).exists() {
+                return current_owned
+                    .map(|owned| !owned.eq_ignore_ascii_case(candidate))
+                    .unwrap_or(true);
+            }
+            false
+        };
+
+        let first = format!("{base}.mp3");
+        if !is_taken(&first) {
+            return first;
+        }
+        for n in 1..10_000u32 {
+            let candidate = format!("{base} ({n}).mp3");
+            if !is_taken(&candidate) {
+                return candidate;
+            }
+        }
+        let fallback_stem = safe_track_stem(video_id).unwrap_or_else(|| "track".to_string());
+        format!("{base} ({fallback_stem}).mp3")
+    }
+
+    fn resolve_entry_audio_path(dir: &Path, entry: &StoredDownloadEntry) -> Option<PathBuf> {
+        let rel = dir.join(&entry.file_name);
+        if rel.is_file() {
+            return Some(rel);
+        }
+        if let Some(ref abs) = entry.file_path {
+            let p = PathBuf::from(abs);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn resolve_aux_file(dir: &Path, rel: &str) -> Option<PathBuf> {
+        let direct = dir.join(rel);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        if !rel.starts_with(META_DIR_NAME) {
+            let in_meta = dir.join(META_DIR_NAME).join(rel);
+            if in_meta.is_file() {
+                return Some(in_meta);
+            }
+        }
+        None
+    }
+
     fn load_index_from_disk(dir: &Path) -> HashMap<String, StoredDownloadEntry> {
-        let index_path = dir.join(INDEX_FILE_NAME);
-        let Ok(raw) = std::fs::read_to_string(&index_path) else {
+        let meta_index = dir.join(META_DIR_NAME).join(INDEX_FILE_NAME);
+        let legacy_index = dir.join(INDEX_FILE_NAME);
+        let raw = if meta_index.is_file() {
+            std::fs::read_to_string(&meta_index).ok()
+        } else if legacy_index.is_file() {
+            std::fs::read_to_string(&legacy_index).ok()
+        } else {
+            None
+        };
+        let Some(raw) = raw else {
             return HashMap::new();
         };
         let Ok(list) = serde_json::from_str::<Vec<StoredDownloadEntry>>(&raw) else {
@@ -90,14 +296,15 @@ impl DownloadManager {
         };
         let mut map = HashMap::new();
         for mut entry in list {
-            if dir.join(&entry.file_name).is_file() {
+            if let Some(resolved_audio) = Self::resolve_entry_audio_path(dir, &entry) {
+                entry.file_path = Some(resolved_audio.to_string_lossy().to_string());
                 if let Some(ref cf) = entry.cover_file {
-                    if !dir.join(cf).is_file() {
+                    if Self::resolve_aux_file(dir, cf).is_none() {
                         entry.cover_file = None;
                     }
                 }
                 if let Some(ref lf) = entry.lyrics_file {
-                    if !dir.join(lf).is_file() {
+                    if Self::resolve_aux_file(dir, lf).is_none() {
                         entry.lyrics_file = None;
                     }
                 }
@@ -114,11 +321,12 @@ impl DownloadManager {
         if !dir.exists() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
+        let meta_dir = Self::ensure_meta_dir(dir)?;
         let mut list: Vec<&StoredDownloadEntry> = entries.values().collect();
         list.sort_by(|a, b| b.downloaded_at.cmp(&a.downloaded_at));
         let json_str = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-        let index_path = dir.join(INDEX_FILE_NAME);
-        let tmp_path = dir.join(format!("{INDEX_FILE_NAME}.tmp"));
+        let index_path = meta_dir.join(INDEX_FILE_NAME);
+        let tmp_path = meta_dir.join(format!("{INDEX_FILE_NAME}.tmp"));
         std::fs::write(&tmp_path, json_str.as_bytes()).map_err(|e| e.to_string())?;
         if index_path.exists() {
             let _ = std::fs::remove_file(&index_path);
@@ -126,7 +334,13 @@ impl DownloadManager {
         std::fs::rename(&tmp_path, &index_path).map_err(|e| {
             let _ = std::fs::remove_file(&tmp_path);
             e.to_string()
-        })
+        })?;
+
+        let legacy_index = dir.join(INDEX_FILE_NAME);
+        if legacy_index.exists() {
+            let _ = std::fs::remove_file(&legacy_index);
+        }
+        Ok(())
     }
 
     /// Safely move a file across same or different drives on Windows:
@@ -148,20 +362,20 @@ impl DownloadManager {
             .map_err(|e| format!("Không thể đọc file nguồn '{}': {e}", src.display()))?
             .len();
         let copied = std::fs::copy(src, dst)
-            .map_err(|e| format!("Không thể sao chép '{}': {e}", src.display()))?;
-        let dst_size = std::fs::metadata(dst)
-            .map_err(|e| format!("Không thể kiểm tra file đích '{}': {e}", dst.display()))?
-            .len();
-
-        if copied != expected_size || dst_size != expected_size {
+            .map_err(|e| format!("Không thể sao chép sang '{}': {e}", dst.display()))?;
+        if copied != expected_size {
             let _ = std::fs::remove_file(dst);
             return Err(format!(
-                "Kích thước file sau khi sao chép không khớp ({dst_size} != {expected_size})"
+                "Kích thước sau khi sao chép không khớp ({copied} != {expected_size})"
             ));
         }
 
-        std::fs::remove_file(src)
-            .map_err(|e| format!("Đã chép xong nhưng không thể xóa file cũ '{}': {e}", src.display()))?;
+        std::fs::remove_file(src).map_err(|e| {
+            format!(
+                "Đã chép xong nhưng không thể xóa file cũ '{}': {e}",
+                src.display()
+            )
+        })?;
         Ok(())
     }
 
@@ -170,6 +384,7 @@ impl DownloadManager {
         video_id: &str,
         percent: u8,
         status: &str,
+        message: Option<String>,
         error: Option<String>,
     ) {
         let _ = app.emit(
@@ -178,30 +393,434 @@ impl DownloadManager {
                 video_id: video_id.to_string(),
                 percent,
                 status: status.to_string(),
+                message,
                 error,
             },
         );
     }
 
-    fn ext_and_mime_from_format(format: &Value) -> (&'static str, &'static str) {
-        let mime = format
-            .get("mimeType")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if mime.contains("mpeg") || mime.contains("mp3") {
-            ("mp3", "audio/mpeg")
-        } else if mime.contains("mp4") || mime.contains("m4a") || mime.contains("aac") {
-            ("m4a", "audio/mp4")
-        } else {
-            ("webm", "audio/webm")
+    fn create_hidden_std_command(program: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new(program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
+    fn create_hidden_tokio_command(program: &Path) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(program);
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
+    fn is_executable_ffmpeg(path: &Path) -> bool {
+        if !path.is_file() {
+            return false;
+        }
+        if let Ok(meta) = std::fs::metadata(path) {
+            if meta.len() < 1_000_000 {
+                return false;
+            }
+        }
+        Self::create_hidden_std_command(path)
+            .arg("-version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    fn find_ffmpeg_in_path() -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        #[cfg(windows)]
+        let exe_names = ["ffmpeg.exe", "ffmpeg"];
+        #[cfg(not(windows))]
+        let exe_names = ["ffmpeg"];
+
+        for dir in std::env::split_paths(&path_var) {
+            for name in exe_names {
+                let candidate = dir.join(name);
+                if Self::is_executable_ffmpeg(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    }
+
+    async fn ensure_ffmpeg(
+        &self,
+        client: &Client,
+        app: &AppHandle,
+        video_id: &str,
+        cancel_flag: &AtomicBool,
+    ) -> Result<PathBuf, String> {
+        if let Some(sys_ffmpeg) = Self::find_ffmpeg_in_path() {
+            return Ok(sys_ffmpeg);
+        }
+
+        let bin_dir = self.app_data_dir.join("bin");
+        let local_ffmpeg = bin_dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        if Self::is_executable_ffmpeg(&local_ffmpeg) {
+            return Ok(local_ffmpeg);
+        }
+
+        let _install_guard = self.ffmpeg_install_lock.lock().await;
+
+        if Self::is_executable_ffmpeg(&local_ffmpeg) {
+            return Ok(local_ffmpeg);
+        }
+
+        if !bin_dir.exists() {
+            std::fs::create_dir_all(&bin_dir)
+                .map_err(|e| format!("Không tạo được thư mục lưu FFmpeg: {e}"))?;
+        }
+
+        Self::emit_progress(
+            app,
+            video_id,
+            5,
+            "preparing_ffmpeg",
+            Some("Đang chuẩn bị bộ chuyển đổi MP3...".to_string()),
+            None,
+        );
+
+        let zip_part = bin_dir.join("ffmpeg-download.zip.part");
+        let exe_part = bin_dir.join("ffmpeg.exe.part");
+        let _ = tokio::fs::remove_file(&zip_part).await;
+        let _ = tokio::fs::remove_file(&exe_part).await;
+
+        let mut downloaded_ok = false;
+        let mut last_err = String::new();
+
+        for zip_url in FFMPEG_DOWNLOAD_URLS {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = tokio::fs::remove_file(&zip_part).await;
+                return Err("__CANCELLED__".to_string());
+            }
+
+            let resp = match client
+                .get(zip_url)
+                .header(header::USER_AGENT, USER_AGENT_WEB)
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => r,
+                Ok(r) => {
+                    last_err = format!("HTTP {}", r.status());
+                    continue;
+                }
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+
+            let total_len = resp.content_length().unwrap_or(0);
+            let mut file = match tokio::fs::File::create(&zip_part).await {
+                Ok(f) => f,
+                Err(e) => {
+                    last_err = e.to_string();
+                    continue;
+                }
+            };
+
+            let mut stream = resp.bytes_stream();
+            let mut written: u64 = 0;
+            let mut last_pct: u8 = 5;
+            let mut stream_err: Option<String> = None;
+
+            while let Some(chunk_res) = stream.next().await {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&zip_part).await;
+                    return Err("__CANCELLED__".to_string());
+                }
+                match chunk_res {
+                    Ok(chunk) => {
+                        if let Err(e) = file.write_all(&chunk).await {
+                            stream_err = Some(e.to_string());
+                            break;
+                        }
+                        written += chunk.len() as u64;
+                        if total_len > 0 {
+                            let pct = (5 + (written.saturating_mul(20) / total_len)).min(25) as u8;
+                            if pct >= last_pct + 2 {
+                                last_pct = pct;
+                                let dl_pct = ((written.saturating_mul(100)) / total_len).min(100);
+                                Self::emit_progress(
+                                    app,
+                                    video_id,
+                                    pct,
+                                    "preparing_ffmpeg",
+                                    Some(format!("Đang chuẩn bị bộ chuyển đổi MP3... ({dl_pct}%)")),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        stream_err = Some(e.to_string());
+                        break;
+                    }
+                }
+            }
+
+            if let Some(err) = stream_err {
+                last_err = err;
+                let _ = tokio::fs::remove_file(&zip_part).await;
+                continue;
+            }
+            if let Err(e) = file.flush().await {
+                last_err = e.to_string();
+                let _ = tokio::fs::remove_file(&zip_part).await;
+                continue;
+            }
+            downloaded_ok = true;
+            break;
+        }
+
+        if !downloaded_ok {
+            let _ = tokio::fs::remove_file(&zip_part).await;
+            return Err(format!(
+                "Không thể tải bộ chuyển đổi MP3 (FFmpeg): {last_err}"
+            ));
+        }
+
+        if cancel_flag.load(Ordering::SeqCst) {
+            let _ = tokio::fs::remove_file(&zip_part).await;
+            return Err("__CANCELLED__".to_string());
+        }
+
+        Self::emit_progress(
+            app,
+            video_id,
+            26,
+            "preparing_ffmpeg",
+            Some("Đang giải nén bộ chuyển đổi MP3...".to_string()),
+            None,
+        );
+
+        let zip_for_extract = zip_part.clone();
+        let exe_part_for_extract = exe_part.clone();
+        let final_for_extract = local_ffmpeg.clone();
+
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let zip_file = std::fs::File::open(&zip_for_extract)
+                .map_err(|e| format!("Không thể mở gói FFmpeg: {e}"))?;
+            let mut archive = zip::ZipArchive::new(zip_file)
+                .map_err(|e| format!("Gói FFmpeg không hợp lệ: {e}"))?;
+
+            let mut target_idx = None;
+            for i in 0..archive.len() {
+                if let Ok(entry) = archive.by_index(i) {
+                    if !entry.is_dir() {
+                        let name = entry.name().replace('\\', "/");
+                        let base = name.rsplit('/').next().unwrap_or("");
+                        if base.eq_ignore_ascii_case("ffmpeg.exe") {
+                            target_idx = Some(i);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let Some(idx) = target_idx else {
+                return Err("Không tìm thấy ffmpeg.exe bên trong gói tải về.".to_string());
+            };
+
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|e| format!("Lỗi đọc ffmpeg.exe từ zip: {e}"))?;
+            let mut out = std::fs::File::create(&exe_part_for_extract)
+                .map_err(|e| format!("Không thể ghi ffmpeg.exe: {e}"))?;
+            std::io::copy(&mut entry, &mut out)
+                .map_err(|e| format!("Lỗi giải nén ffmpeg.exe: {e}"))?;
+            out.sync_all().map_err(|e| e.to_string())?;
+            drop(out);
+
+            if final_for_extract.exists() {
+                let _ = std::fs::remove_file(&final_for_extract);
+            }
+            std::fs::rename(&exe_part_for_extract, &final_for_extract)
+                .map_err(|e| format!("Không thể lưu ffmpeg.exe: {e}"))?;
+            let _ = std::fs::remove_file(&zip_for_extract);
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("Lỗi tác vụ giải nén FFmpeg: {e}"))??;
+
+        if !Self::is_executable_ffmpeg(&local_ffmpeg) {
+            return Err("FFmpeg sau khi giải nén không hoạt động hợp lệ.".to_string());
+        }
+
+        Ok(local_ffmpeg)
+    }
+
+    async fn run_ffmpeg_once(
+        ffmpeg_path: &Path,
+        args: &[String],
+        cancel_flag: &AtomicBool,
+        out_path: &Path,
+    ) -> Result<(), String> {
+        let mut child = Self::create_hidden_tokio_command(ffmpeg_path)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Không thể khởi chạy FFmpeg: {e}"))?;
+
+        loop {
+            if cancel_flag.load(Ordering::SeqCst) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                let _ = tokio::fs::remove_file(out_path).await;
+                return Err("__CANCELLED__".to_string());
+            }
+
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    if status.success() && out_path.is_file() {
+                        let size = std::fs::metadata(out_path).map(|m| m.len()).unwrap_or(0);
+                        if size > 1024 {
+                            return Ok(());
+                        }
+                    }
+                    let mut err_buf = String::new();
+                    if let Some(mut stderr) = child.stderr.take() {
+                        use tokio::io::AsyncReadExt;
+                        let _ = stderr.read_to_string(&mut err_buf).await;
+                    }
+                    let trimmed_err = err_buf.lines().rev().take(3).collect::<Vec<_>>().join(" ");
+                    let _ = tokio::fs::remove_file(out_path).await;
+                    return Err(if trimmed_err.is_empty() {
+                        format!("FFmpeg trả về mã lỗi {}", status)
+                    } else {
+                        format!("FFmpeg chuyển MP3 thất bại: {trimmed_err}")
+                    });
+                }
+                Ok(None) => {
+                    sleep(Duration::from_millis(120)).await;
+                }
+                Err(e) => {
+                    let _ = child.kill().await;
+                    let _ = tokio::fs::remove_file(out_path).await;
+                    return Err(format!("Lỗi theo dõi tiến trình FFmpeg: {e}"));
+                }
+            }
         }
     }
 
-    fn to_public_track(
-        entry: &StoredDownloadEntry,
-        proxy: &LocalStreamProxy,
-    ) -> DownloadedTrack {
+    async fn convert_to_mp3(
+        ffmpeg_path: &Path,
+        raw_audio_path: &Path,
+        cover_path: Option<&Path>,
+        mp3_out_path: &Path,
+        title: &str,
+        artist: &str,
+        cancel_flag: &AtomicBool,
+    ) -> Result<(), String> {
+        let raw_str = raw_audio_path.to_string_lossy().to_string();
+        let out_str = mp3_out_path.to_string_lossy().to_string();
+        let meta_title = format!("title={}", title.replace(['\r', '\n'], " "));
+        let meta_artist = format!("artist={}", artist.replace(['\r', '\n'], " "));
+
+        let valid_cover = cover_path.filter(|p| {
+            p.is_file() && std::fs::metadata(p).map(|m| m.len() > 512).unwrap_or(false)
+        });
+
+        if let Some(cov) = valid_cover {
+            let cov_str = cov.to_string_lossy().to_string();
+            let args_with_art = vec![
+                "-y".to_string(),
+                "-hide_banner".to_string(),
+                "-loglevel".to_string(),
+                "error".to_string(),
+                "-i".to_string(),
+                raw_str.clone(),
+                "-i".to_string(),
+                cov_str,
+                "-map".to_string(),
+                "0:a:0".to_string(),
+                "-map".to_string(),
+                "1:v:0".to_string(),
+                "-c:v".to_string(),
+                "mjpeg".to_string(),
+                "-disposition:v:0".to_string(),
+                "attached_pic".to_string(),
+                "-metadata:s:v".to_string(),
+                "title=Album cover".to_string(),
+                "-metadata:s:v".to_string(),
+                "comment=Cover (front)".to_string(),
+                "-codec:a".to_string(),
+                "libmp3lame".to_string(),
+                "-b:a".to_string(),
+                "320k".to_string(),
+                "-ar".to_string(),
+                "44100".to_string(),
+                "-id3v2_version".to_string(),
+                "3".to_string(),
+                "-write_id3v1".to_string(),
+                "1".to_string(),
+                "-metadata".to_string(),
+                meta_title.clone(),
+                "-metadata".to_string(),
+                meta_artist.clone(),
+                "-metadata".to_string(),
+                "comment=Tày Music Offline 320kbps".to_string(),
+                out_str.clone(),
+            ];
+
+            match Self::run_ffmpeg_once(ffmpeg_path, &args_with_art, cancel_flag, mp3_out_path)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) if e == "__CANCELLED__" => return Err(e),
+                Err(err) => {
+                    log::warn!(
+                        "[Downloader] FFmpeg embed cover failed ({err}), retrying audio-only MP3 conversion..."
+                    );
+                }
+            }
+        }
+
+        let args_audio_only = vec![
+            "-y".to_string(),
+            "-hide_banner".to_string(),
+            "-loglevel".to_string(),
+            "error".to_string(),
+            "-i".to_string(),
+            raw_str,
+            "-vn".to_string(),
+            "-codec:a".to_string(),
+            "libmp3lame".to_string(),
+            "-b:a".to_string(),
+            "320k".to_string(),
+            "-ar".to_string(),
+            "44100".to_string(),
+            "-id3v2_version".to_string(),
+            "3".to_string(),
+            "-write_id3v1".to_string(),
+            "1".to_string(),
+            "-metadata".to_string(),
+            meta_title,
+            "-metadata".to_string(),
+            meta_artist,
+            "-metadata".to_string(),
+            "comment=Tày Music Offline 320kbps".to_string(),
+            out_str,
+        ];
+
+        Self::run_ffmpeg_once(ffmpeg_path, &args_audio_only, cancel_flag, mp3_out_path).await
+    }
+
+    fn to_public_track(entry: &StoredDownloadEntry, proxy: &LocalStreamProxy) -> DownloadedTrack {
         let local_cover_url = entry
             .cover_file
             .as_ref()
@@ -212,6 +831,7 @@ impl DownloadManager {
             artist: entry.artist.clone(),
             duration: entry.duration,
             file_name: entry.file_name.clone(),
+            file_path: entry.file_path.clone(),
             mime_type: entry.mime_type.clone(),
             cover_file: entry.cover_file.clone(),
             lyrics_file: entry.lyrics_file.clone(),
@@ -267,7 +887,7 @@ impl DownloadManager {
             .map_err(|e| format!("Không tạo được file tạm: {e}"))?;
         let total = segment_urls.len();
         let mut total_bytes = 0u64;
-        let mut last_pct = 2u8;
+        let mut last_pct = 28u8;
 
         for (idx, seg_url) in segment_urls.iter().enumerate() {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -291,10 +911,10 @@ impl DownloadManager {
                 .map_err(|e| format!("Lỗi ghi file tạm: {e}"))?;
             total_bytes += bytes.len() as u64;
 
-            let pct = (2 + ((idx + 1) * 88 / total)).min(90) as u8;
+            let pct = (28 + ((idx + 1) * 50 / total)).min(78) as u8;
             if pct >= last_pct + 2 || idx + 1 == total {
                 last_pct = pct;
-                Self::emit_progress(app, video_id, pct, "downloading", None);
+                Self::emit_progress(app, video_id, pct, "downloading", None, None);
             }
         }
 
@@ -379,13 +999,13 @@ impl DownloadManager {
                 written += chunk.len() as u64;
             }
             file.flush().await.map_err(|e| e.to_string())?;
-            Self::emit_progress(app, video_id, 90, "downloading", None);
+            Self::emit_progress(app, video_id, 78, "downloading", None, None);
             return Ok(written);
         }
 
         let mut offset = 0u64;
         let mut rn = 0u64;
-        let mut last_pct = 2u8;
+        let mut last_pct = 28u8;
 
         while offset < total_length {
             if cancel_flag.load(Ordering::SeqCst) {
@@ -440,10 +1060,10 @@ impl DownloadManager {
             offset += bytes.len() as u64;
             rn += 1;
 
-            let pct = (2 + (offset.saturating_mul(88) / total_length)).min(90) as u8;
+            let pct = (28 + (offset.saturating_mul(50) / total_length)).min(78) as u8;
             if pct >= last_pct + 2 || offset >= total_length {
                 last_pct = pct;
-                Self::emit_progress(app, video_id, pct, "downloading", None);
+                Self::emit_progress(app, video_id, pct, "downloading", None, None);
             }
         }
 
@@ -453,7 +1073,7 @@ impl DownloadManager {
 
     async fn download_cover_image(
         client: &Client,
-        dir: &Path,
+        meta_dir: &Path,
         stem: &str,
         vid: &str,
         thumbnail_url: Option<&str>,
@@ -493,9 +1113,9 @@ impl DownloadManager {
                 continue;
             }
             let file_name = format!("{stem}.jpg");
-            let dest = dir.join(&file_name);
+            let dest = meta_dir.join(&file_name);
             if tokio::fs::write(&dest, &bytes).await.is_ok() {
-                return Some(file_name);
+                return Some(format!("{META_DIR_NAME}/{file_name}"));
             }
         }
         None
@@ -535,7 +1155,7 @@ impl DownloadManager {
             flags: self.cancel_flags.clone(),
         };
 
-        Self::emit_progress(app, &vid, 0, "queued", None);
+        Self::emit_progress(app, &vid, 0, "queued", None, None);
 
         let _permit = self
             .semaphore
@@ -544,11 +1164,31 @@ impl DownloadManager {
             .map_err(|e| format!("Không thể khởi tạo hàng đợi tải: {e}"))?;
 
         if cancel_flag.load(Ordering::SeqCst) {
-            Self::emit_progress(app, &vid, 0, "cancelled", None);
+            Self::emit_progress(app, &vid, 0, "cancelled", None, None);
             return Ok(None);
         }
 
-        Self::emit_progress(app, &vid, 2, "downloading", None);
+        // Ensure FFmpeg is available before downloading audio stream
+        let ffmpeg_path = match self.ensure_ffmpeg(http_client, app, &vid, &cancel_flag).await {
+            Ok(p) => p,
+            Err(e) if e == "__CANCELLED__" => {
+                Self::emit_progress(app, &vid, 0, "cancelled", None, None);
+                return Ok(None);
+            }
+            Err(err) => {
+                Self::emit_progress(app, &vid, 0, "error", None, Some(err.clone()));
+                return Err(err);
+            }
+        };
+
+        Self::emit_progress(
+            app,
+            &vid,
+            28,
+            "downloading",
+            Some("Đang tải luồng âm thanh...".to_string()),
+            None,
+        );
 
         let q = quality.as_deref().unwrap_or("HIGH");
         let playback = if soundcloud::is_soundcloud_id(&vid) {
@@ -560,13 +1200,13 @@ impl DownloadManager {
         let playback = match playback {
             Ok(pb) => pb,
             Err(err) => {
-                Self::emit_progress(app, &vid, 0, "error", Some(err.clone()));
+                Self::emit_progress(app, &vid, 0, "error", None, Some(err.clone()));
                 return Err(err);
             }
         };
 
         if cancel_flag.load(Ordering::SeqCst) {
-            Self::emit_progress(app, &vid, 0, "cancelled", None);
+            Self::emit_progress(app, &vid, 0, "cancelled", None, None);
             return Ok(None);
         }
 
@@ -574,31 +1214,18 @@ impl DownloadManager {
         if !dir.exists() {
             std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         }
+        let meta_dir = Self::ensure_meta_dir(&dir)?;
 
         let is_hls = playback
             .format
             .get("isHls")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let (ext, mime_type) = if is_hls {
-            ("mp3", "audio/mpeg")
-        } else {
-            Self::ext_and_mime_from_format(&playback.format)
-        };
 
-        let audio_file_name = format!("{stem}.{ext}");
-        let part_path = dir.join(format!("{audio_file_name}.part"));
-        let final_audio_path = dir.join(&audio_file_name);
-
-        // Remove older extension files if re-downloading in another codec
-        for old_ext in ["m4a", "webm", "opus", "mp3", "mp4", "aac", "ogg"] {
-            if old_ext != ext {
-                let p = dir.join(format!("{stem}.{old_ext}"));
-                if p.exists() {
-                    let _ = tokio::fs::remove_file(p).await;
-                }
-            }
-        }
+        let raw_part_path = meta_dir.join(format!("{stem}.raw.part"));
+        let mp3_tmp_path = meta_dir.join(format!("{stem}.converting.mp3"));
+        let _ = tokio::fs::remove_file(&raw_part_path).await;
+        let _ = tokio::fs::remove_file(&mp3_tmp_path).await;
 
         // Check passed/cached lyrics upfront and spawn online lyrics fetch in parallel with audio download
         let mut initial_lrc = lyrics_lrc.filter(|s| !s.trim().is_empty());
@@ -634,7 +1261,7 @@ impl DownloadManager {
             Self::fetch_hls_to_file(
                 http_client,
                 &playback.original_stream_url,
-                &part_path,
+                &raw_part_path,
                 &cancel_flag,
                 app,
                 &vid,
@@ -644,7 +1271,7 @@ impl DownloadManager {
             Self::fetch_chunked_audio_to_file(
                 http_client,
                 &playback,
-                &part_path,
+                &raw_part_path,
                 &cancel_flag,
                 app,
                 &vid,
@@ -652,40 +1279,33 @@ impl DownloadManager {
             .await
         };
 
-        let file_size = match dl_res {
-            Ok(bytes) => bytes,
-            Err(e) if e == "__CANCELLED__" => {
-                if let Some(handle) = lyrics_task {
-                    handle.abort();
-                }
-                let _ = tokio::fs::remove_file(&part_path).await;
-                Self::emit_progress(app, &vid, 0, "cancelled", None);
+        if let Err(err) = dl_res {
+            if let Some(handle) = lyrics_task {
+                handle.abort();
+            }
+            let _ = tokio::fs::remove_file(&raw_part_path).await;
+            if err == "__CANCELLED__" {
+                Self::emit_progress(app, &vid, 0, "cancelled", None, None);
                 return Ok(None);
             }
-            Err(err) => {
-                if let Some(handle) = lyrics_task {
-                    handle.abort();
-                }
-                let _ = tokio::fs::remove_file(&part_path).await;
-                Self::emit_progress(app, &vid, 0, "error", Some(err.clone()));
-                return Err(err);
-            }
-        };
-
-        if final_audio_path.exists() {
-            let _ = tokio::fs::remove_file(&final_audio_path).await;
+            Self::emit_progress(app, &vid, 0, "error", None, Some(err.clone()));
+            return Err(err);
         }
-        tokio::fs::rename(&part_path, &final_audio_path)
-            .await
-            .map_err(|e| format!("Không thể hoàn tất lưu file âm thanh: {e}"))?;
 
-        Self::emit_progress(app, &vid, 94, "downloading", None);
+        Self::emit_progress(
+            app,
+            &vid,
+            80,
+            "downloading",
+            Some("Đang tải ảnh bìa & lời bài hát...".to_string()),
+            None,
+        );
 
-        // Await cover artwork and parallel lyrics fetch concurrently
+        // Await cover artwork (stored in .meta/) and parallel lyrics fetch concurrently
         let (cover_file, fetched_lyrics_opt) = tokio::join!(
             Self::download_cover_image(
                 http_client,
-                &dir,
+                &meta_dir,
                 &stem,
                 &vid,
                 thumbnail_url.as_deref(),
@@ -699,6 +1319,43 @@ impl DownloadManager {
             }
         );
 
+        let cover_abs_path = cover_file
+            .as_ref()
+            .map(|cf| dir.join(cf));
+
+        Self::emit_progress(
+            app,
+            &vid,
+            84,
+            "converting",
+            Some("Đang chuyển đổi MP3 320kbps & nhúng ảnh bìa...".to_string()),
+            None,
+        );
+
+        let conv_res = Self::convert_to_mp3(
+            &ffmpeg_path,
+            &raw_part_path,
+            cover_abs_path.as_deref(),
+            &mp3_tmp_path,
+            &title,
+            &artist,
+            &cancel_flag,
+        )
+        .await;
+
+        // Always remove raw stream temp file immediately after conversion
+        let _ = tokio::fs::remove_file(&raw_part_path).await;
+
+        if let Err(err) = conv_res {
+            let _ = tokio::fs::remove_file(&mp3_tmp_path).await;
+            if err == "__CANCELLED__" {
+                Self::emit_progress(app, &vid, 0, "cancelled", None, None);
+                return Ok(None);
+            }
+            Self::emit_progress(app, &vid, 0, "error", None, Some(err.clone()));
+            return Err(err);
+        }
+
         let mut effective_lrc = initial_lrc;
         if effective_lrc.is_none() {
             if let Some(fetched) = fetched_lyrics_opt {
@@ -710,12 +1367,17 @@ impl DownloadManager {
         }
 
         let lyrics_file = if let Some(ref lrc_text) = effective_lrc {
-            let lf = format!("{stem}.lrc");
-            if tokio::fs::write(dir.join(&lf), lrc_text.as_bytes())
+            let lf_name = format!("{stem}.lrc");
+            if tokio::fs::write(meta_dir.join(&lf_name), lrc_text.as_bytes())
                 .await
                 .is_ok()
             {
-                Some(lf)
+                // Remove legacy root .lrc if present
+                let legacy_lrc = dir.join(&lf_name);
+                if legacy_lrc.is_file() {
+                    let _ = tokio::fs::remove_file(legacy_lrc).await;
+                }
+                Some(format!("{META_DIR_NAME}/{lf_name}"))
             } else {
                 None
             }
@@ -723,15 +1385,66 @@ impl DownloadManager {
             None
         };
 
-        Self::emit_progress(app, &vid, 98, "downloading", None);
+        // Remove legacy root cover if present
+        for cov_ext in ["jpg", "png", "webp"] {
+            let legacy_cov = dir.join(format!("{stem}.{cov_ext}"));
+            if legacy_cov.is_file() {
+                let _ = tokio::fs::remove_file(legacy_cov).await;
+            }
+        }
+
+        Self::emit_progress(
+            app,
+            &vid,
+            96,
+            "converting",
+            Some("Đang lưu file MP3 hoàn chỉnh...".to_string()),
+            None,
+        );
+
+        let mp3_file_name = {
+            let idx_guard = self.index.read().await;
+            Self::build_unique_mp3_filename(&dir, &idx_guard, &vid, &title, &artist)
+        };
+        let final_mp3_path = dir.join(&mp3_file_name);
+
+        // Clean up any older file owned by this video_id (e.g., legacy {stem}.m4a)
+        let old_owned_path = {
+            let idx_guard = self.index.read().await;
+            idx_guard
+                .get(&vid)
+                .and_then(|old| Self::resolve_entry_audio_path(&dir, old))
+        };
+        if let Some(old_p) = old_owned_path {
+            if old_p != final_mp3_path && old_p.is_file() {
+                let _ = tokio::fs::remove_file(&old_p).await;
+            }
+        }
+        for old_ext in ["m4a", "webm", "opus", "mp3", "mp4", "aac", "ogg"] {
+            let legacy_p = dir.join(format!("{stem}.{old_ext}"));
+            if legacy_p != final_mp3_path && legacy_p.is_file() {
+                let _ = tokio::fs::remove_file(legacy_p).await;
+            }
+        }
+
+        if final_mp3_path.exists() {
+            let _ = tokio::fs::remove_file(&final_mp3_path).await;
+        }
+        Self::safe_move_file(&mp3_tmp_path, &final_mp3_path)?;
+
+        let file_size = tokio::fs::metadata(&final_mp3_path)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
 
         let entry = StoredDownloadEntry {
             video_id: vid.clone(),
             title: title.clone(),
             artist: artist.clone(),
             duration,
-            file_name: audio_file_name,
-            mime_type: mime_type.to_string(),
+            file_name: mp3_file_name,
+            file_path: Some(final_mp3_path.to_string_lossy().to_string()),
+            mime_type: "audio/mpeg".to_string(),
             cover_file,
             lyrics_file,
             file_size,
@@ -757,7 +1470,7 @@ impl DownloadManager {
         });
         let _ = db.upsert_song_value(&song_json);
 
-        Self::emit_progress(app, &vid, 100, "completed", None);
+        Self::emit_progress(app, &vid, 100, "completed", None, None);
         Ok(Some(Self::to_public_track(&entry, proxy)))
     }
 
@@ -774,7 +1487,7 @@ impl DownloadManager {
             false
         };
         if found {
-            Self::emit_progress(app, vid, 0, "cancelled", None);
+            Self::emit_progress(app, vid, 0, "cancelled", None, None);
         }
         found
     }
@@ -796,12 +1509,26 @@ impl DownloadManager {
         };
 
         if let Some(entry) = removed_entry {
-            let _ = tokio::fs::remove_file(dir.join(&entry.file_name)).await;
-            if let Some(cf) = entry.cover_file {
-                let _ = tokio::fs::remove_file(dir.join(cf)).await;
+            if let Some(audio_p) = Self::resolve_entry_audio_path(&dir, &entry) {
+                let _ = tokio::fs::remove_file(audio_p).await;
             }
-            if let Some(lf) = entry.lyrics_file {
-                let _ = tokio::fs::remove_file(dir.join(lf)).await;
+            if let Some(ref cf) = entry.cover_file {
+                if let Some(p) = Self::resolve_aux_file(&dir, cf) {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+            }
+            if let Some(ref lf) = entry.lyrics_file {
+                if let Some(p) = Self::resolve_aux_file(&dir, lf) {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+            }
+            if let Some(stem) = safe_track_stem(vid) {
+                for ext in ["jpg", "png", "webp", "lrc", "raw.part", "converting.mp3"] {
+                    let meta_p = dir.join(META_DIR_NAME).join(format!("{stem}.{ext}"));
+                    if meta_p.is_file() {
+                        let _ = tokio::fs::remove_file(meta_p).await;
+                    }
+                }
             }
             return Ok(true);
         }
@@ -815,6 +1542,10 @@ impl DownloadManager {
                 if p.exists() {
                     let _ = tokio::fs::remove_file(p).await;
                 }
+                let meta_p = dir.join(META_DIR_NAME).join(format!("{stem}.{ext}"));
+                if meta_p.exists() {
+                    let _ = tokio::fs::remove_file(meta_p).await;
+                }
             }
         }
         Ok(false)
@@ -825,7 +1556,7 @@ impl DownloadManager {
         let guard = self.index.read().await;
         let mut tracks: Vec<DownloadedTrack> = guard
             .values()
-            .filter(|e| dir.join(&e.file_name).is_file())
+            .filter(|e| Self::resolve_entry_audio_path(&dir, e).is_some())
             .map(|e| Self::to_public_track(e, proxy))
             .collect();
         tracks.sort_by(|a, b| b.downloaded_at.cmp(&a.downloaded_at));
@@ -840,10 +1571,7 @@ impl DownloadManager {
         let vid = video_id.trim();
         let dir = self.downloads_dir.read().await.clone();
         let entry = self.index.read().await.get(vid)?.clone();
-        let audio_path = dir.join(&entry.file_name);
-        if !audio_path.is_file() {
-            return None;
-        }
+        let audio_path = Self::resolve_entry_audio_path(&dir, &entry)?;
         let actual_size = std::fs::metadata(&audio_path)
             .map(|m| m.len())
             .unwrap_or(entry.file_size);
@@ -860,7 +1588,7 @@ impl DownloadManager {
             playback_tracking: None,
             format: json!({
                 "mimeType": entry.mime_type,
-                "bitrate": 160000,
+                "bitrate": if entry.mime_type == "audio/mpeg" { 320000 } else { 160000 },
                 "contentLength": actual_size,
                 "isLocal": true
             }),
@@ -875,23 +1603,31 @@ impl DownloadManager {
     pub async fn read_local_lyrics(&self, video_id: &str) -> Option<String> {
         let vid = video_id.trim();
         let dir = self.downloads_dir.read().await.clone();
-        let file_name = {
+        let rel_opt = {
             let guard = self.index.read().await;
-            guard
-                .get(vid)
-                .and_then(|e| e.lyrics_file.clone())
-                .or_else(|| safe_track_stem(vid).map(|s| format!("{s}.lrc")))
-        }?;
-        let path = dir.join(file_name);
-        if !path.is_file() {
-            return None;
+            guard.get(vid).and_then(|e| e.lyrics_file.clone())
+        };
+        let mut candidates = Vec::new();
+        if let Some(rel) = rel_opt {
+            candidates.push(dir.join(&rel));
+            if !rel.starts_with(META_DIR_NAME) {
+                candidates.push(dir.join(META_DIR_NAME).join(&rel));
+            }
         }
-        let text = tokio::fs::read_to_string(&path).await.ok()?;
-        if text.trim().is_empty() {
-            None
-        } else {
-            Some(text)
+        if let Some(stem) = safe_track_stem(vid) {
+            candidates.push(dir.join(META_DIR_NAME).join(format!("{stem}.lrc")));
+            candidates.push(dir.join(format!("{stem}.lrc")));
         }
+        for path in candidates {
+            if path.is_file() {
+                if let Ok(text) = tokio::fs::read_to_string(&path).await {
+                    if !text.trim().is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub async fn get_storage_info(&self) -> StorageInfo {
@@ -901,20 +1637,23 @@ impl DownloadManager {
         let mut track_count = 0usize;
 
         for entry in guard.values() {
-            let audio_p = dir.join(&entry.file_name);
-            if audio_p.is_file() {
+            if let Some(audio_p) = Self::resolve_entry_audio_path(&dir, entry) {
                 track_count += 1;
                 total_bytes += std::fs::metadata(&audio_p)
                     .map(|m| m.len())
                     .unwrap_or(entry.file_size);
                 if let Some(ref cf) = entry.cover_file {
-                    if let Ok(m) = std::fs::metadata(dir.join(cf)) {
-                        total_bytes += m.len();
+                    if let Some(p) = Self::resolve_aux_file(&dir, cf) {
+                        if let Ok(m) = std::fs::metadata(p) {
+                            total_bytes += m.len();
+                        }
                     }
                 }
                 if let Some(ref lf) = entry.lyrics_file {
-                    if let Ok(m) = std::fs::metadata(dir.join(lf)) {
-                        total_bytes += m.len();
+                    if let Some(p) = Self::resolve_aux_file(&dir, lf) {
+                        if let Ok(m) = std::fs::metadata(p) {
+                            total_bytes += m.len();
+                        }
                     }
                 }
             }
@@ -964,30 +1703,87 @@ impl DownloadManager {
         let _ = std::fs::remove_file(&probe_file);
 
         if migrate_existing {
-            let entries: Vec<StoredDownloadEntry> =
-                self.index.read().await.values().cloned().collect();
-            for entry in &entries {
-                let files = [
-                    Some(entry.file_name.as_str()),
-                    entry.cover_file.as_deref(),
-                    entry.lyrics_file.as_deref(),
-                ];
-                for file_opt in files {
-                    if let Some(fname) = file_opt {
-                        let src = old_dir.join(fname);
-                        let dst = new_dir.join(fname);
-                        if src.is_file() {
-                            Self::safe_move_file(&src, &dst)?;
+            let new_meta_dir = Self::ensure_meta_dir(&new_dir)?;
+            let mut updated_entries = HashMap::new();
+            let old_entries: Vec<(String, StoredDownloadEntry)> = {
+                let guard = self.index.read().await;
+                guard.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            };
+
+            for (vid, mut entry) in old_entries {
+                if let Some(src_audio) = Self::resolve_entry_audio_path(&old_dir, &entry) {
+                    let dst_audio = new_dir.join(&entry.file_name);
+                    Self::safe_move_file(&src_audio, &dst_audio)?;
+                    entry.file_path = Some(dst_audio.to_string_lossy().to_string());
+                }
+
+                if let Some(ref cf) = entry.cover_file.clone() {
+                    if let Some(src_cover) = Self::resolve_aux_file(&old_dir, cf) {
+                        let base_name = src_cover
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("{vid}.jpg"));
+                        let dst_cover = new_meta_dir.join(&base_name);
+                        Self::safe_move_file(&src_cover, &dst_cover)?;
+                        entry.cover_file = Some(format!("{META_DIR_NAME}/{base_name}"));
+                    }
+                }
+
+                if let Some(ref lf) = entry.lyrics_file.clone() {
+                    if let Some(src_lrc) = Self::resolve_aux_file(&old_dir, lf) {
+                        let base_name = src_lrc
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| format!("{vid}.lrc"));
+                        let dst_lrc = new_meta_dir.join(&base_name);
+                        Self::safe_move_file(&src_lrc, &dst_lrc)?;
+                        entry.lyrics_file = Some(format!("{META_DIR_NAME}/{base_name}"));
+                    }
+                }
+
+                updated_entries.insert(vid, entry);
+            }
+
+            // Move any remaining auxiliary files inside old .meta/ directory
+            let old_meta_dir = old_dir.join(META_DIR_NAME);
+            if old_meta_dir.is_dir() {
+                if let Ok(read_dir) = std::fs::read_dir(&old_meta_dir) {
+                    for item in read_dir.flatten() {
+                        let src_p = item.path();
+                        if src_p.is_file() {
+                            if let Some(fname) = src_p.file_name().and_then(|n| n.to_str()) {
+                                if fname == INDEX_FILE_NAME
+                                    || fname.ends_with(".tmp")
+                                    || fname.ends_with(".part")
+                                {
+                                    continue;
+                                }
+                                let dst_p = new_meta_dir.join(fname);
+                                if !dst_p.exists() {
+                                    let _ = Self::safe_move_file(&src_p, &dst_p);
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            let idx_guard = self.index.read().await;
-            Self::write_index_to_disk(&new_dir, &idx_guard)?;
-            let old_idx = old_dir.join(INDEX_FILE_NAME);
-            if old_idx.exists() {
-                let _ = std::fs::remove_file(old_idx);
+            {
+                let mut idx_guard = self.index.write().await;
+                *idx_guard = updated_entries;
+                Self::write_index_to_disk(&new_dir, &idx_guard)?;
+            }
+
+            for old_idx in [
+                old_dir.join(META_DIR_NAME).join(INDEX_FILE_NAME),
+                old_dir.join(INDEX_FILE_NAME),
+            ] {
+                if old_idx.exists() {
+                    let _ = std::fs::remove_file(old_idx);
+                }
+            }
+            if old_meta_dir.is_dir() {
+                let _ = std::fs::remove_dir(&old_meta_dir);
             }
         } else {
             let loaded = Self::load_index_from_disk(&new_dir);
@@ -999,11 +1795,4 @@ impl DownloadManager {
 
         Ok(self.get_storage_info().await)
     }
-}
-
-#[allow(dead_code)]
-fn _unused_regex_anchor() -> Option<Regex> {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let _ = &RE;
-    None
 }

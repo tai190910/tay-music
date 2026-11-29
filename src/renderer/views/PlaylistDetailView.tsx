@@ -127,7 +127,12 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
   const downloadedInPlaylist = songs.filter((s) => Boolean(downloadedMap[(s.videoId || s.id || "").trim()])).length;
   const activeInPlaylist = songs.filter((s) => {
     const st = downloadProgressMap[(s.videoId || s.id || "").trim()]?.status;
-    return st === "queued" || st === "downloading";
+    return (
+      st === "queued" ||
+      st === "preparing_ffmpeg" ||
+      st === "downloading" ||
+      st === "converting"
+    );
   }).length;
   const allDownloadedInPlaylist = songs.length > 0 && downloadedInPlaylist === songs.length;
 
@@ -139,7 +144,14 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
     const pending = songs.filter((s) => {
       const vid = (s.videoId || s.id || "").trim();
       const st = downloadProgressMap[vid]?.status;
-      return vid && !downloadedMap[vid] && st !== "queued" && st !== "downloading";
+      return (
+        vid &&
+        !downloadedMap[vid] &&
+        st !== "queued" &&
+        st !== "preparing_ffmpeg" &&
+        st !== "downloading" &&
+        st !== "converting"
+      );
     });
     if (pending.length === 0) return;
     showInfoToast(`Đang xếp hàng tải ${pending.length} bài hát xuống máy...`);

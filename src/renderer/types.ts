@@ -129,6 +129,7 @@ export interface DownloadedTrack {
   artist: string;
   duration?: number | null;
   fileName: string;
+  filePath?: string | null;
   mimeType: string;
   coverFile?: string | null;
   lyricsFile?: string | null;
@@ -142,7 +143,15 @@ export interface DownloadedTrack {
 export interface DownloadProgressEvent {
   videoId: string;
   percent: number;
-  status: "queued" | "downloading" | "completed" | "cancelled" | "error";
+  status:
+    | "queued"
+    | "preparing_ffmpeg"
+    | "downloading"
+    | "converting"
+    | "completed"
+    | "cancelled"
+    | "error";
+  message?: string | null;
   error?: string | null;
 }
 
@@ -239,6 +248,7 @@ export interface MochyApi {
   onDownloadProgress: (callback: (progress: DownloadProgressEvent) => void) => () => void;
   getStorageInfo: () => Promise<StorageInfo>;
   pickDownloadsFolder: () => Promise<string | null>;
+  openDownloadsFolder: () => Promise<void>;
   changeDownloadsDir: (newDir: string, migrateExisting: boolean) => Promise<StorageInfo>;
   exportUserDataBackup: (frontendSettings?: Record<string, any> | null) => Promise<string | null>;
   importUserDataBackup: () => Promise<BackupImportResult | null>;

@@ -320,6 +320,8 @@ pub struct DownloadedTrack {
     #[serde(default)]
     pub duration: Option<i64>,
     pub file_name: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
     pub mime_type: String,
     #[serde(default)]
     pub cover_file: Option<String>,
@@ -340,6 +342,8 @@ pub struct DownloadProgressEvent {
     pub video_id: String,
     pub percent: u8,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

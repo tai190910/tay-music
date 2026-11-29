@@ -30,7 +30,10 @@ export const DownloadButton: React.FC<DownloadButtonProps> = ({
   const isDownloaded = Boolean(downloadedMap[vid]);
   const progress = downloadProgressMap[vid];
   const isDownloading =
-    progress?.status === "queued" || progress?.status === "downloading";
+    progress?.status === "queued" ||
+    progress?.status === "preparing_ffmpeg" ||
+    progress?.status === "downloading" ||
+    progress?.status === "converting";
 
   const iconCls = size === "md" ? "w-5 h-5" : "w-3.5 h-3.5";
   const ringSize = size === "md" ? 20 : 15;
@@ -61,7 +64,7 @@ export const DownloadButton: React.FC<DownloadButtonProps> = ({
       <button
         type="button"
         onClick={handleClick}
-        title={`Đang tải (${pct}%) - Bấm để hủy`}
+        title={`${progress?.message || "Đang tải"} (${pct}%) - Bấm để hủy`}
         aria-label={`Hủy tải ${song.title}`}
         className={`relative group/dl rounded-full flex items-center justify-center bg-white/[0.08] hover:bg-rose-500/20 text-white transition-colors cursor-pointer flex-shrink-0 ${padCls} ${className}`}
       >
@@ -121,7 +124,7 @@ export const DownloadButton: React.FC<DownloadButtonProps> = ({
     <button
       type="button"
       onClick={handleClick}
-      title="Tải xuống nghe Offline (kèm ảnh bìa & lyrics)"
+      title="Tải xuống MP3 320kbps Offline (kèm ảnh bìa & lyrics)"
       aria-label={`Tải xuống ${song.title}`}
       className={`rounded-full hover:bg-white/[0.10] text-white/55 hover:text-white transition-colors cursor-pointer flex-shrink-0 ${padCls} ${className}`}
     >

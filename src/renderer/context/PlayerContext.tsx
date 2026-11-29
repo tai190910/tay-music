@@ -466,6 +466,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const isOnlineRef = useRef<boolean>(isOnline);
   const downloadedMapRef = useRef<Record<string, DownloadedTrack>>(downloadedMap);
   const infoToastTimerRef = useRef<number | null>(null);
+  const ffmpegToastShownRef = useRef<boolean>(false);
 
   const loadGenRef = useRef<number>(0);
   const preloadGenRef = useRef<number>(0);
@@ -936,6 +937,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     const unlistenProgress = window.mochyApi?.onDownloadProgress?.((evt) => {
       if (!evt?.videoId) return;
+      if (evt.status === "preparing_ffmpeg") {
+        if (!ffmpegToastShownRef.current) {
+          ffmpegToastShownRef.current = true;
+          showInfoToast(evt.message || "Đang chuẩn bị bộ chuyển đổi MP3...");
+        }
+      } else {
+        ffmpegToastShownRef.current = false;
+      }
+
       if (evt.status === "completed") {
         setDownloadProgressMap((prev) => {
           const copy = { ...prev };

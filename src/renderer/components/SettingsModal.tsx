@@ -287,7 +287,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const showStorageActions = useMemo(() => {
     if (!trimmedQuery) return activeCategory === "storage";
     return (
-      "storage lich su history lyric offset reset spotify import thu muc luu nhac folder offline backup restore sao luu khoi phuc json".includes(
+      "storage lich su history lyric offset reset spotify import thu muc luu nhac folder mp3 usb mo thu muc offline backup restore sao luu khoi phuc json".includes(
         trimmedQuery
       ) ||
       trimmedQuery.includes("history") ||
@@ -297,6 +297,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       trimmedQuery.includes("xoa") ||
       trimmedQuery.includes("folder") ||
       trimmedQuery.includes("thư mục") ||
+      trimmedQuery.includes("mp3") ||
+      trimmedQuery.includes("usb") ||
       trimmedQuery.includes("backup") ||
       trimmedQuery.includes("restore") ||
       trimmedQuery.includes("sao lưu") ||
@@ -373,6 +375,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setDirFeedback(`Lỗi: ${msg}`);
     } finally {
       setIsMigratingDir(false);
+    }
+  };
+
+  const handleOpenDownloadsFolder = async () => {
+    setDirFeedback(null);
+    try {
+      await window.mochyApi?.openDownloadsFolder?.();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err?.message || "Không thể mở thư mục MP3";
+      setDirFeedback(`Lỗi: ${msg}`);
     }
   };
 
@@ -916,7 +928,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   </div>
                   <div className="rounded-2xl bg-white/[0.04] border border-white/[0.07] divide-y divide-white/[0.06] overflow-hidden">
                     {/* Downloads folder selector + migration */}
-                    <div className="px-4 py-3.5 min-h-[76px] flex items-center justify-between gap-4">
+                    <div className="px-4 py-3.5 min-h-[76px] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div className="flex items-start gap-3.5 min-w-0">
                         <div className="w-9 h-9 rounded-full bg-emerald-500/15 border border-emerald-400/25 flex items-center justify-center shrink-0 text-emerald-300 mt-0.5">
                           <FolderOpen className="w-4 h-4" />
@@ -924,7 +936,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-2">
                             <span className="text-[13.5px] font-medium text-[#f5f5f7]">
-                              Thư mục lưu nhạc tải về
+                              Thư mục lưu nhạc tải về (MP3 320kbps)
                             </span>
                             {storageInfo && (
                               <span className="text-[11px] px-2 py-0.5 rounded-full bg-white/[0.08] text-emerald-300 font-medium tabular-nums">
@@ -947,15 +959,25 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={handleChangeDownloadsDir}
-                        disabled={isMigratingDir}
-                        className="min-h-[40px] px-4 rounded-full bg-white/[0.09] hover:bg-white/[0.18] text-[12.5px] font-medium text-[#f5f5f7] transition-colors shrink-0 disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
-                      >
-                        {isMigratingDir && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                        <span>{isMigratingDir ? "Đang chuyển..." : "Đổi thư mục"}</span>
-                      </button>
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={handleOpenDownloadsFolder}
+                          className="min-h-[40px] px-3.5 rounded-full bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-[12px] font-semibold text-emerald-200 transition-colors flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5" />
+                          <span>Mở thư mục MP3 (Copy USB)</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleChangeDownloadsDir}
+                          disabled={isMigratingDir}
+                          className="min-h-[40px] px-4 rounded-full bg-white/[0.09] hover:bg-white/[0.18] text-[12.5px] font-medium text-[#f5f5f7] transition-colors shrink-0 disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
+                        >
+                          {isMigratingDir && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                          <span>{isMigratingDir ? "Đang chuyển..." : "Đổi thư mục"}</span>
+                        </button>
+                      </div>
                     </div>
 
                     {/* Backup & Restore JSON */}

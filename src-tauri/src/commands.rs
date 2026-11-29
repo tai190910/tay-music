@@ -21,6 +21,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_opener::OpenerExt;
 
 pub struct AppState {
     pub db: Arc<MochyDatabase>,
@@ -811,6 +812,34 @@ pub async fn pick_downloads_folder(app: AppHandle) -> Result<Option<String>, Str
         });
     let picked = rx.await.map_err(|e| e.to_string())?;
     Ok(picked.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn open_downloads_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let dir = state.downloader.downloads_dir_handle().read().await.clone();
+    if !dir.exists() {
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Không thể tạo thư mục lưu nhạc: {e}"))?;
+    }
+    let path_str = dir.to_string_lossy().to_string();
+    if app.opener().open_path(&path_str, None::<&str>).is_ok() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Không thể mở Windows Explorer: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Không thể mở thư mục lưu nhạc trên hệ thống này.".to_string())
+    }
 }
 
 #[tauri::command]
