@@ -11,6 +11,8 @@ import {
   ChevronLeft,
   ChevronRight,
   Disc,
+  SlidersHorizontal,
+  Sparkles,
 } from "lucide-react";
 import type { ActiveView, Playlist } from "../types.ts";
 import appIcon from "../assets/app-icon.png";
@@ -27,6 +29,8 @@ interface SidebarProps {
   onOpenLikedSongs: () => void;
   onOpenCreatePlaylist: () => void;
   onOpenSpotifyImport: () => void;
+  onOpenAudioFx?: () => void;
+  onOpenRewrap?: () => void;
   onOpenSettings: () => void;
   playlistRefreshKey: number;
 }
@@ -61,6 +65,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onOpenLikedSongs,
   onOpenCreatePlaylist,
   onOpenSpotifyImport,
+  onOpenAudioFx,
+  onOpenRewrap,
   onOpenSettings,
   playlistRefreshKey,
 }) => {
@@ -379,8 +385,32 @@ export const Sidebar: React.FC<SidebarProps> = ({
                 className="w-[calc(100%-10px)] mr-2.5 h-10 px-3 rounded-2xl bg-white/[0.04] border border-white/[0.06] text-white/75 hover:text-white v10-spotlight font-medium flex items-center gap-3 text-left cursor-pointer"
               >
                 <Plus className="w-4 h-4 text-[#4ade80] flex-shrink-0" />
-                <span className="text-[13px] truncate">Nhập từ Spotify</span>
+                <span className="text-[13px] truncate">Nhập nhạc</span>
               </button>
+
+              {onOpenAudioFx && (
+                <button
+                  type="button"
+                  onClick={onOpenAudioFx}
+                  onMouseMove={handleSpotlightMove}
+                  className="w-[calc(100%-10px)] mr-2.5 h-10 px-3 rounded-2xl bg-white/[0.04] border border-white/[0.06] text-white/75 hover:text-white v10-spotlight font-medium flex items-center gap-3 text-left cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-4 h-4 text-sky-300 flex-shrink-0" />
+                  <span className="text-[13px] truncate">Audio FX Lab</span>
+                </button>
+              )}
+
+              {onOpenRewrap && (
+                <button
+                  type="button"
+                  onClick={onOpenRewrap}
+                  onMouseMove={handleSpotlightMove}
+                  className="w-[calc(100%-10px)] mr-2.5 h-10 px-3 rounded-2xl bg-white/[0.04] border border-white/[0.06] text-white/75 hover:text-white v10-spotlight font-medium flex items-center gap-3 text-left cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4 text-rose-300 flex-shrink-0" />
+                  <span className="text-[13px] truncate">Rewrap Thống kê</span>
+                </button>
+              )}
 
               {/* Playlists Section */}
               <div className="pt-3 mt-2 border-t border-white/[0.08]">
@@ -598,14 +628,14 @@ export const Sidebar: React.FC<SidebarProps> = ({
               </button>
             </div>
 
-            {/* Import Spotify */}
+            {/* Import Music Hub */}
             <div data-dock-slot className="w-10 h-10 flex items-center justify-center flex-shrink-0">
               <button
                 data-dock-btn
                 type="button"
                 onClick={onOpenSpotifyImport}
-                title="Nhập từ Spotify"
-                aria-label="Nhập từ Spotify"
+                title="Nhập nhạc (YouTube, Spotify, Apple Music, SoundCloud, USB)"
+                aria-label="Nhập nhạc"
                 style={{ transformOrigin: "center center" }}
                 className="w-10 h-10 rounded-full bg-white/[0.07] hover:bg-white/[0.15] border border-white/[0.10] text-[#4ade80] hover:text-white flex items-center justify-center cursor-pointer"
               >
@@ -674,19 +704,51 @@ export const Sidebar: React.FC<SidebarProps> = ({
             )}
           </div>
 
-          {/* Bottom Settings Dock Circle */}
-          <div data-dock-slot className="w-10 h-10 flex items-center justify-center flex-shrink-0 pt-1">
-            <button
-              data-dock-btn
-              type="button"
-              onClick={onOpenSettings}
-              title="Cài đặt (Settings)"
-              aria-label="Cài đặt"
-              style={{ transformOrigin: "center center" }}
-              className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/[0.12] text-white/80 hover:text-white flex items-center justify-center cursor-pointer"
-            >
-              <Settings className="w-[18px] h-[18px]" />
-            </button>
+          {/* Bottom Utility & Settings Dock Circles */}
+          <div className="flex flex-col items-center gap-1.5 flex-shrink-0 pt-1">
+            {onOpenRewrap && (
+              <div data-dock-slot className="w-10 h-10 flex items-center justify-center flex-shrink-0">
+                <button
+                  data-dock-btn
+                  type="button"
+                  onClick={onOpenRewrap}
+                  title="Tày Music Rewrap — Thống kê nghe nhạc"
+                  aria-label="Mở Tày Music Rewrap"
+                  style={{ transformOrigin: "center center" }}
+                  className="w-10 h-10 rounded-full bg-white/[0.07] hover:bg-white/[0.15] border border-white/[0.10] text-rose-300 hover:text-white flex items-center justify-center cursor-pointer"
+                >
+                  <Sparkles className="w-[17px] h-[17px]" />
+                </button>
+              </div>
+            )}
+            {onOpenAudioFx && (
+              <div data-dock-slot className="w-10 h-10 flex items-center justify-center flex-shrink-0">
+                <button
+                  data-dock-btn
+                  type="button"
+                  onClick={onOpenAudioFx}
+                  title="Audio FX Lab (EQ, Warmth, Reverb, 8D)"
+                  aria-label="Mở Audio FX Lab"
+                  style={{ transformOrigin: "center center" }}
+                  className="w-10 h-10 rounded-full bg-white/[0.07] hover:bg-white/[0.15] border border-white/[0.10] text-sky-300 hover:text-white flex items-center justify-center cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-[17px] h-[17px]" />
+                </button>
+              </div>
+            )}
+            <div data-dock-slot className="w-10 h-10 flex items-center justify-center flex-shrink-0">
+              <button
+                data-dock-btn
+                type="button"
+                onClick={onOpenSettings}
+                title="Cài đặt (Settings)"
+                aria-label="Cài đặt"
+                style={{ transformOrigin: "center center" }}
+                className="w-10 h-10 rounded-full bg-white/[0.08] hover:bg-white/[0.16] border border-white/[0.12] text-white/80 hover:text-white flex items-center justify-center cursor-pointer"
+              >
+                <Settings className="w-[18px] h-[18px]" />
+              </button>
+            </div>
           </div>
         </div>
       )}

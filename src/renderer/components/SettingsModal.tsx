@@ -28,19 +28,32 @@ import {
   FolderOpen,
   Download,
   Upload,
+  Palette,
+  Lock,
+  Unlock,
+  Captions,
+  Activity,
+  RefreshCw,
+  ExternalLink,
 } from "lucide-react";
 import { usePlayer, type AppSettings } from "../context/PlayerContext.tsx";
 import type { StorageInfo, YouTubeAccountInfo } from "../types.ts";
+import { LYRICS_FONT_OPTIONS, getLyricsFontFamilyCss } from "../utils/lyricsTypography.ts";
+import { TRANSITION_CURVE_OPTIONS } from "../audio/transitionCurves.ts";
+import { EQ_PRESETS, sanitizeAudioFxState } from "../audio/audioFxEngine.ts";
+import { AudioDeviceIcon } from "./AudioOutputPopover.tsx";
+import { describeOutputKind } from "../audio/audioOutput.ts";
 
 interface SettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   onOpenSpotifyImport: () => void;
+  onOpenAudioFx?: () => void;
   onHistoryCleared?: () => void;
   focusPlaybackKey?: number;
 }
 
-type SettingsCategory = "playback" | "now-playing" | "audio" | "storage";
+type SettingsCategory = "playback" | "now-playing" | "customisation" | "audio" | "storage";
 
 type ToggleKey = {
   [K in keyof AppSettings]: AppSettings[K] extends boolean ? K : never;
@@ -48,7 +61,7 @@ type ToggleKey = {
 
 interface ToggleSettingMeta {
   key: ToggleKey;
-  category: "playback" | "now-playing" | "audio";
+  category: "playback" | "now-playing" | "customisation" | "audio";
   section: string;
   title: string;
   description: string;
@@ -138,6 +151,7 @@ const CATEGORIES: {
 }[] = [
   { id: "playback", label: "Playback", icon: Play },
   { id: "now-playing", label: "Now playing", icon: Sparkles },
+  { id: "customisation", label: "Customisation", icon: Palette },
   { id: "audio", label: "Audio", icon: SlidersHorizontal },
   { id: "storage", label: "Storage", icon: HardDrive },
 ];
@@ -162,6 +176,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   isOpen,
   onClose,
   onOpenSpotifyImport,
+  onOpenAudioFx,
   onHistoryCleared,
   focusPlaybackKey = 0,
 }) => {
@@ -171,6 +186,21 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     resetBotCircuitBreaker,
     discordStatus,
     refreshDownloadedTracks,
+    audioFx,
+    updateAudioFx,
+    floatingLyricsState,
+    toggleFloatingLyrics,
+    setFloatingLyricsLock,
+    accentColor,
+    outputDevices,
+    defaultOutputLabel,
+    selectedOutputDeviceId,
+    selectedOutputDeviceLabel,
+    selectedOutputDeviceKind,
+    outputPermissionError,
+    isRefreshingOutputs,
+    setOutputDevice,
+    refreshOutputDevices,
   } = usePlayer();
   const [activeCategory, setActiveCategory] = useState<SettingsCategory>("playback");
   const [searchQuery, setSearchQuery] = useState("");
@@ -217,6 +247,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setSearchQuery("");
     }
   }, [focusPlaybackKey]);
+
+  useEffect(() => {
+    if (isOpen && activeCategory === "audio") {
+      void refreshOutputDevices(true);
+    }
+  }, [isOpen, activeCategory, refreshOutputDevices]);
 
   useEffect(() => {
     if (!window.mochyApi?.onYouTubeAuthChanged) return;
@@ -278,10 +314,32 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   const showQualityControl = useMemo(() => {
     if (!trimmedQuery) return activeCategory === "audio";
-    return "stream quality chat luong am thanh high medium low".includes(trimmedQuery) ||
+    return "stream quality chat luong am thanh high medium low audio fx eq reverb 8d output device loa tai nghe bluetooth mixer".includes(trimmedQuery) ||
       trimmedQuery.includes("quality") ||
       trimmedQuery.includes("audio") ||
+      trimmedQuery.includes("eq") ||
+      trimmedQuery.includes("fx") ||
+      trimmedQuery.includes("output") ||
+      trimmedQuery.includes("device") ||
+      trimmedQuery.includes("loa") ||
+      trimmedQuery.includes("tai nghe") ||
+      trimmedQuery.includes("bluetooth") ||
       trimmedQuery.includes("stream");
+  }, [activeCategory, trimmedQuery]);
+
+  const showCustomisationControls = useMemo(() => {
+    if (!trimmedQuery) return activeCategory === "customisation";
+    return (
+      "customisation font lyrics chu phong co chu glow opacity floating loi noi visualizer song nhac".includes(
+        trimmedQuery
+      ) ||
+      trimmedQuery.includes("font") ||
+      trimmedQuery.includes("lyric") ||
+      trimmedQuery.includes("floating") ||
+      trimmedQuery.includes("visualizer") ||
+      trimmedQuery.includes("glow") ||
+      trimmedQuery.includes("chữ")
+    );
   }, [activeCategory, trimmedQuery]);
 
   const showStorageActions = useMemo(() => {
@@ -393,9 +451,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setIsBackingUp(true);
     setBackupFeedback(null);
     try {
-      const savedPath = await window.mochyApi.exportUserDataBackup(settings);
+      // Strictly pick only non-sensitive UI, playback & FX preferences (never cookies/tokens)
+      const safeFrontendPayload = {
+        ...settings,
+        audioFx,
+      };
+      const savedPath = await window.mochyApi.exportUserDataBackup(safeFrontendPayload);
       if (savedPath) {
-        setBackupFeedback(`Đã xuất bản sao lưu ra "${savedPath}"`);
+        setBackupFeedback(`Đã xuất bản sao lưu an toàn ra "${savedPath}"`);
       }
     } catch (err: any) {
       const msg = typeof err === "string" ? err : err?.message || "Không thể xuất file sao lưu";
@@ -413,10 +476,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const res = await window.mochyApi.importUserDataBackup();
       if (res) {
         if (res.frontendSettings && typeof res.frontendSettings === "object") {
-          updateSettings(res.frontendSettings as Partial<AppSettings>);
+          const { audioFx: importedFx, ...importedSettings } = res.frontendSettings as Record<string, any>;
+          updateSettings(importedSettings as Partial<AppSettings>);
+          if (importedFx && typeof importedFx === "object") {
+            updateAudioFx(sanitizeAudioFxState(importedFx));
+          }
         }
         window.dispatchEvent(new CustomEvent("tay-likes-changed"));
         window.dispatchEvent(new CustomEvent("tay-playlist-changed"));
+        window.dispatchEvent(new CustomEvent("tay-transitions-changed"));
         onHistoryCleared?.();
         setBackupFeedback(
           `Đã khôi phục ${res.songsRestored} bài hát, ${res.likedRestored} bài yêu thích và ${res.playlistsRestored} playlist`
@@ -860,18 +928,470 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <span>6s (Mặc định)</span>
                         <span>12s</span>
                       </div>
+
+                      {/* Global Default Crossfade Curve */}
+                      <div className="pt-3 mt-1 border-t border-white/[0.06] space-y-2">
+                        <div className="text-[12px] text-[#9a9aa0] font-medium">
+                          Đường cong hòa trộn mặc định
+                        </div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                          {TRANSITION_CURVE_OPTIONS.map((opt) => {
+                            const active = settings.crossfadeCurve === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => updateSettings({ crossfadeCurve: opt.id })}
+                                title={opt.description}
+                                className={`min-h-[38px] px-2.5 py-1.5 rounded-xl border text-[11.5px] font-semibold transition-colors cursor-pointer ${
+                                  active
+                                    ? "bg-white text-[#121216] border-white"
+                                    : "bg-white/[0.04] hover:bg-white/[0.09] border-white/[0.08] text-[#c7c7cc]"
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </div>
               );
             })()}
 
-            {/* Audio Quality Selector */}
-            {showQualityControl && (
-              <div>
-                <div className="text-[12px] font-semibold text-[#8e8e93] mb-2.5">
-                  Chất lượng stream ưu tiên
+            {/* Customisation: Font Customizer + Live Preview + Floating Lyrics + Visualizer */}
+            {showCustomisationControls && (
+              <div className="space-y-4">
+                <div>
+                  <div className="text-[12px] font-semibold text-[#8e8e93] mb-2.5">
+                    Font Customizer • Giao diện lời bài hát
+                  </div>
+                  <div className="rounded-2xl bg-white/[0.04] border border-white/[0.07] p-4 space-y-4">
+                    {/* Live Preview Box */}
+                    <div className="rounded-xl bg-[#0d0e14]/90 border border-white/[0.08] p-4 space-y-2">
+                      <div className="flex items-center justify-between text-[10.5px] text-white/45 uppercase tracking-wider">
+                        <span>Xem trước (Live Preview)</span>
+                        <span>{settings.lyricsFontSize}px</span>
+                      </div>
+                      <div
+                        className="space-y-1.5 py-1"
+                        style={{ fontFamily: getLyricsFontFamilyCss(settings.lyricsFontFamily) }}
+                      >
+                        <p
+                          className="font-semibold text-white truncate"
+                          style={{
+                            fontSize: `${Math.max(13, settings.lyricsFontSize - 3)}px`,
+                            opacity: settings.lyricsInactiveOpacity,
+                          }}
+                        >
+                          Đêm nay gió khẽ qua hàng cây
+                        </p>
+                        <p
+                          className="font-bold text-white truncate"
+                          style={{
+                            fontSize: `${settings.lyricsFontSize}px`,
+                            textShadow: settings.lyricsActiveGlow
+                              ? `0 0 18px rgba(${accentColor.rgbString}, 0.7), 0 0 6px rgba(255,255,255,0.28)`
+                              : "none",
+                          }}
+                        >
+                          Từng giai điệu dịu êm vang lên thật gần
+                        </p>
+                        <p
+                          className="font-semibold text-white truncate"
+                          style={{
+                            fontSize: `${Math.max(13, settings.lyricsFontSize - 3)}px`,
+                            opacity: settings.lyricsInactiveOpacity,
+                          }}
+                        >
+                          Giữ trọn khoảnh khắc bên Tày Music
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Font Family Choices */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                      {LYRICS_FONT_OPTIONS.map((opt) => {
+                        const active = settings.lyricsFontFamily === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => updateSettings({ lyricsFontFamily: opt.id })}
+                            className={`min-h-[54px] px-3 py-2 rounded-xl border text-left transition-all cursor-pointer ${
+                              active
+                                ? "bg-white text-[#121216] border-white shadow-sm"
+                                : "bg-white/[0.04] hover:bg-white/[0.08] border-white/[0.08] text-[#c7c7cc]"
+                            }`}
+                          >
+                            <div
+                              style={{ fontFamily: opt.cssFamily }}
+                              className="text-[12.5px] font-bold truncate"
+                            >
+                              {opt.label}
+                            </div>
+                            <div
+                              className={`text-[10.5px] mt-0.5 truncate ${
+                                active ? "text-[#3a3a3c]" : "text-[#8e8e93]"
+                              }`}
+                            >
+                              {opt.hint}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Size & Opacity Sliders */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
+                      <label className="block space-y-1.5">
+                        <div className="flex justify-between text-[12px]">
+                          <span className="text-[#9a9aa0] font-medium">Cỡ chữ lời bài hát</span>
+                          <span className="font-mono font-semibold text-white tabular-nums">
+                            {settings.lyricsFontSize}px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={16}
+                          max={32}
+                          step={1}
+                          value={settings.lyricsFontSize}
+                          onChange={(e) =>
+                            updateSettings({ lyricsFontSize: parseInt(e.target.value, 10) || 20 })
+                          }
+                          className="w-full h-1.5 rounded-full accent-[#fa243c] cursor-pointer"
+                        />
+                      </label>
+
+                      <label className="block space-y-1.5">
+                        <div className="flex justify-between text-[12px]">
+                          <span className="text-[#9a9aa0] font-medium">Độ mờ dòng chưa hát</span>
+                          <span className="font-mono font-semibold text-white tabular-nums">
+                            {Math.round(settings.lyricsInactiveOpacity * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.15}
+                          max={0.65}
+                          step={0.05}
+                          value={settings.lyricsInactiveOpacity}
+                          onChange={(e) =>
+                            updateSettings({ lyricsInactiveOpacity: parseFloat(e.target.value) })
+                          }
+                          className="w-full h-1.5 rounded-full accent-[#fa243c] cursor-pointer"
+                        />
+                      </label>
+                    </div>
+
+                    {/* Active Line Glow Switch */}
+                    <div className="pt-2 border-t border-white/[0.06] flex items-center justify-between gap-4">
+                      <div>
+                        <div className="text-[13px] font-medium text-[#f5f5f7]">
+                          Hiệu ứng phát sáng câu đang hát (Glow)
+                        </div>
+                        <p className="text-[11.5px] text-[#8e8e93] mt-0.5">
+                          Tỏa ánh sáng nhẹ theo màu ảnh bìa trên câu hát hiện tại
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.lyricsActiveGlow}
+                        aria-label="Hiệu ứng phát sáng câu đang hát"
+                        onClick={() =>
+                          updateSettings({ lyricsActiveGlow: !settings.lyricsActiveGlow })
+                        }
+                        className={`relative w-12 h-7 rounded-full shrink-0 transition-colors cursor-pointer ${
+                          settings.lyricsActiveGlow ? "bg-[#fa243c]" : "bg-white/[0.16]"
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-1 left-1 w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                            settings.lyricsActiveGlow ? "translate-x-5" : "translate-x-0"
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
                 </div>
+
+                {/* Desktop Floating Lyrics & Visualizer Controls */}
+                <div>
+                  <div className="text-[12px] font-semibold text-[#8e8e93] mb-2.5">
+                    Lời nổi màn hình (Floating Lyrics) &amp; Visualizer
+                  </div>
+                  <div className="rounded-2xl bg-white/[0.04] border border-white/[0.07] divide-y divide-white/[0.06] overflow-hidden">
+                    <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-full bg-white/[0.08] flex items-center justify-center text-white shrink-0">
+                          <Captions className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-medium text-[#f5f5f7]">
+                            Desktop Floating Lyrics (Always-on-Top)
+                          </div>
+                          <p className="text-[12px] text-[#8e8e93] mt-0.5">
+                            Cửa sổ lời trong suốt nổi trên mọi ứng dụng và hỗ trợ khóa xuyên chuột
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {floatingLyricsState.visible && (
+                          <button
+                            type="button"
+                            onClick={() => setFloatingLyricsLock(!floatingLyricsState.locked)}
+                            className={`min-h-[38px] px-3 rounded-full border text-[12px] font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                              floatingLyricsState.locked
+                                ? "bg-amber-500 text-black border-amber-400"
+                                : "bg-white/[0.08] hover:bg-white/[0.14] border-white/[0.12] text-white"
+                            }`}
+                          >
+                            {floatingLyricsState.locked ? (
+                              <>
+                                <Unlock className="w-3.5 h-3.5" />
+                                <span>Mở khóa xuyên chuột</span>
+                              </>
+                            ) : (
+                              <>
+                                <Lock className="w-3.5 h-3.5" />
+                                <span>Khóa xuyên chuột</span>
+                              </>
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => toggleFloatingLyrics()}
+                          className={`min-h-[38px] px-4 rounded-full text-[12px] font-semibold transition-colors cursor-pointer ${
+                            floatingLyricsState.visible
+                              ? "bg-[#fa243c] text-white hover:bg-[#ff3b52]"
+                              : "bg-white text-[#121216] hover:bg-[#e5e5ea]"
+                          }`}
+                        >
+                          {floatingLyricsState.visible ? "Đang bật" : "Bật lời nổi"}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="px-4 py-3.5 flex items-center justify-between gap-4">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-full bg-white/[0.08] flex items-center justify-center text-white shrink-0">
+                          <Activity className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-medium text-[#f5f5f7]">
+                            Live Audio Visualizer trong Fullscreen
+                          </div>
+                          <p className="text-[12px] text-[#8e8e93] mt-0.5">
+                            Hiển thị sóng tần số thời gian thực theo nhạc trong trình phát toàn màn hình
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.visualizerEnabled}
+                        aria-label="Live Audio Visualizer"
+                        onClick={() =>
+                          updateSettings({ visualizerEnabled: !settings.visualizerEnabled })
+                        }
+                        className={`relative w-12 h-7 rounded-full shrink-0 transition-colors cursor-pointer ${
+                          settings.visualizerEnabled ? "bg-[#fa243c]" : "bg-white/[0.16]"
+                        }`}
+                      >
+                        <span
+                          className={`absolute top-1 left-1 w-5 h-5 rounded-full bg-white shadow-sm transition-transform ${
+                            settings.visualizerEnabled ? "translate-x-5" : "translate-x-0"
+                          }`}
+                        />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Audio Quality Selector + Audio FX Rack Launcher + Per-App Output Device */}
+            {showQualityControl && (
+              <div className="space-y-4">
+                <div>
+                  <div className="text-[12px] font-semibold text-[#8e8e93] mb-2.5">
+                    Thiết bị phát âm thanh (Audio Output)
+                  </div>
+                  <div className="rounded-2xl bg-white/[0.04] border border-white/[0.07] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div className="w-9 h-9 rounded-full bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0 text-sky-300">
+                          <AudioDeviceIcon kind={selectedOutputDeviceKind} className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-medium text-[#f5f5f7] truncate">
+                            {selectedOutputDeviceId
+                              ? selectedOutputDeviceLabel || "Thiết bị tùy chỉnh"
+                              : "Mặc định hệ thống (System Default)"}
+                          </div>
+                          <p className="text-[12px] text-[#8e8e93] mt-0.5 truncate">
+                            {selectedOutputDeviceId
+                              ? "Phát riêng qua thiết bị đã chọn độc lập với loa Windows"
+                              : defaultOutputLabel || "Theo loa mặc định hiện tại của Windows"}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => void refreshOutputDevices(true)}
+                          disabled={isRefreshingOutputs}
+                          className="min-h-[36px] px-3 rounded-full bg-white/[0.08] hover:bg-white/[0.14] text-[12px] font-medium text-white flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingOutputs ? "animate-spin" : ""}`} />
+                          <span>Làm mới</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => window.mochyApi?.openWindowsSoundMixer?.().catch(() => {})}
+                          className="min-h-[36px] px-3 rounded-full bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/30 text-[12px] font-medium text-sky-200 flex items-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <ExternalLink className="w-3.5 h-3.5" />
+                          <span>Windows Sound Mixer</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => void setOutputDevice("", "")}
+                        className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-left transition-colors cursor-pointer ${
+                          !selectedOutputDeviceId
+                            ? "bg-emerald-500/18 border border-emerald-400/35"
+                            : "bg-white/[0.03] hover:bg-white/[0.08] border border-transparent"
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <Volume2 className="w-4 h-4 text-white/75 flex-shrink-0" />
+                          <div className="min-w-0">
+                            <div className="text-[12.5px] font-semibold text-white truncate">
+                              Mặc định hệ thống (System Default)
+                            </div>
+                            <div className="text-[11px] text-[#8e8e93] truncate">
+                              {defaultOutputLabel || "Theo cài đặt mặc định Windows"}
+                            </div>
+                          </div>
+                        </div>
+                        {!selectedOutputDeviceId && (
+                          <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                        )}
+                      </button>
+
+                      {outputDevices.map((dev) => {
+                        const isActive = selectedOutputDeviceId === dev.deviceId;
+                        return (
+                          <button
+                            key={dev.deviceId}
+                            type="button"
+                            onClick={() => void setOutputDevice(dev.deviceId, dev.label)}
+                            className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl text-left transition-colors cursor-pointer ${
+                              isActive
+                                ? "bg-emerald-500/18 border border-emerald-400/35"
+                                : "bg-white/[0.03] hover:bg-white/[0.08] border border-transparent"
+                            }`}
+                          >
+                            <div className="flex items-center gap-3 min-w-0">
+                              <AudioDeviceIcon kind={dev.kind} className="w-4 h-4 text-white/80 flex-shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-[12.5px] font-medium text-white truncate">
+                                  {dev.label}
+                                </div>
+                                <div className="text-[11px] text-[#8e8e93] truncate">
+                                  {describeOutputKind(dev.kind)}
+                                </div>
+                              </div>
+                            </div>
+                            {isActive && (
+                              <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {outputPermissionError && (
+                      <div className="rounded-xl border border-amber-400/30 bg-amber-500/10 px-3.5 py-2.5 text-[11.5px] text-amber-100 flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          {outputPermissionError === "no_mic"
+                            ? "Máy không có micro nên WebView2 chưa liệt kê được loa phụ. Dùng Windows Sound Mixer để gán loa riêng cho Tày Music."
+                            : "WebView2 chưa được cấp quyền liệt kê thiết bị âm thanh phụ."}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => window.mochyApi?.openWindowsSoundMixer?.().catch(() => {})}
+                          className="px-3 py-1 rounded-lg bg-amber-400 text-black font-semibold hover:bg-amber-300 transition-colors cursor-pointer"
+                        >
+                          Mở Sound Mixer
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {onOpenAudioFx && (
+                  <div>
+                    <div className="text-[12px] font-semibold text-[#8e8e93] mb-2.5">
+                      Bộ xử lý hiệu ứng âm thanh (Audio FX Rack)
+                    </div>
+                    <div className="rounded-2xl bg-white/[0.04] border border-white/[0.07] p-4 flex flex-wrap items-center justify-between gap-4">
+                      <div className="flex items-center gap-3.5 min-w-0">
+                        <div className="w-9 h-9 rounded-full bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center shrink-0 text-emerald-300">
+                          <SlidersHorizontal className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-[13.5px] font-medium text-[#f5f5f7]">
+                            Audio FX Lab (10-Band EQ, Warmth, Reverb, 8D)
+                          </div>
+                          <p className="text-[12px] text-[#8e8e93] mt-0.5">
+                            {audioFx.bypass
+                              ? "Đang ở chế độ Bypass âm thanh gốc"
+                              : `Preset EQ: ${
+                                  EQ_PRESETS.find((p) => p.id === audioFx.eq.preset)?.label || "Tùy chỉnh"
+                                } • ${
+                                  [
+                                    audioFx.eq.enabled,
+                                    audioFx.colour.enabled,
+                                    audioFx.reverb.enabled,
+                                    audioFx.spatial8d.enabled,
+                                    audioFx.dynamics.enabled,
+                                  ].filter(Boolean).length
+                                } module đang hoạt động`}
+                          </p>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onClose();
+                          onOpenAudioFx();
+                        }}
+                        className="min-h-[40px] px-4 rounded-full bg-emerald-500 text-black hover:bg-emerald-400 text-[12.5px] font-bold transition-colors shrink-0 cursor-pointer"
+                      >
+                        Mở Audio FX Lab
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <div className="text-[12px] font-semibold text-[#8e8e93] mb-2.5">
+                    Chất lượng stream ưu tiên
+                  </div>
                 <div className="rounded-2xl bg-white/[0.04] border border-white/[0.07] p-4 space-y-3">
                   <div className="flex items-center gap-3.5">
                     <div className="w-9 h-9 rounded-full bg-white/[0.08] flex items-center justify-center shrink-0 text-[#f5f5f7]">
@@ -916,6 +1436,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     })}
                   </div>
                 </div>
+              </div>
               </div>
             )}
 
@@ -991,7 +1512,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             Sao lưu &amp; Khôi phục dữ liệu cũ
                           </div>
                           <p className="text-[12px] text-[#8e8e93] mt-0.5">
-                            Xuất hoặc nhập Playlists, Bài hát đã thích và Cài đặt (.json) khi đổi máy hoặc cài bản Setup
+                            Xuất hoặc nhập Playlists, chuyển bài tùy chỉnh, Audio FX và Cài đặt (.json). Đã tự động lọc bỏ toàn bộ Cookie, Token và dữ liệu tài khoản.
                           </p>
                           {backupFeedback && (
                             <p className="text-[11.5px] text-emerald-300 mt-1 flex items-center gap-1">
@@ -1101,10 +1622,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                       <div className="min-w-0">
                         <div className="text-[13.5px] font-medium text-[#f5f5f7]">
-                          Spotify Uplink Importer
+                          Trung tâm Nhập nhạc đa nền tảng
                         </div>
                         <p className="text-[12px] text-[#8e8e93] mt-0.5">
-                          Nhập playlist từ link Spotify hoặc đồng bộ thư viện đã lưu
+                          Nhập playlist từ YouTube, Spotify, Apple Music, SoundCloud hoặc USB
                         </p>
                       </div>
                     </div>
@@ -1117,7 +1638,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       }}
                       className="min-h-[40px] px-4 rounded-full bg-white text-[#121216] hover:bg-[#e5e5ea] text-[12.5px] font-semibold transition-colors shrink-0"
                     >
-                      Mở Uplink
+                      Nhập nhạc
                     </button>
                   </div>
                 </div>
@@ -1131,6 +1652,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               !showYouTubeAuthControl &&
               !showDiscordControl &&
               !showCrossfadeControl &&
+              !showCustomisationControls &&
               !showQualityControl &&
               !showStorageActions && (
                 <div className="rounded-2xl bg-white/[0.03] border border-white/[0.06] py-12 px-6 text-center text-[#8e8e93] text-[13px]">

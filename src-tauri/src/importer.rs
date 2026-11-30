@@ -16,7 +16,7 @@ use tokio::sync::Mutex;
 use tokio::time::{sleep, Duration};
 use unicode_normalization::UnicodeNormalization;
 
-const DESKTOP_USER_AGENT: &str =
+pub const DESKTOP_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const API_BASE: &str = "https://api.spotify.com/v1";
 
@@ -88,6 +88,7 @@ impl SpotifyClient {
                                 tracks,
                                 total,
                                 source_url: Some(format!("https://open.spotify.com/playlist/{id}")),
+                                platform: Some("spotify".to_string()),
                             });
                         }
                     }
@@ -238,6 +239,7 @@ impl SpotifyClient {
             tracks,
             total,
             source_url: Some(format!("https://open.spotify.com/{}/{id}", caps[1].to_string())),
+            platform: Some("spotify".to_string()),
         })
     }
 
@@ -2363,12 +2365,24 @@ impl MusicImportService {
             });
         };
 
+        let is_direct_youtube = parsed.platform.as_deref() == Some("youtube");
+        let platform_desc = match parsed.platform.as_deref() {
+            Some("youtube") => "Nhập từ YouTube / YT Music",
+            Some("apple_music") => "Nhập từ Apple Music",
+            Some("soundcloud") => "Nhập từ SoundCloud",
+            _ => "Nhập từ Spotify",
+        };
+
         emit(
             on_progress,
             "matching",
             0,
             0,
-            Some("Bắt đầu tìm kiếm...".to_string()),
+            Some(if is_direct_youtube {
+                "Đang nhập trực tiếp danh sách từ YouTube...".to_string()
+            } else {
+                "Bắt đầu tìm kiếm...".to_string()
+            }),
             None,
         );
 
@@ -2388,6 +2402,45 @@ impl MusicImportService {
                 None,
             );
 
+            // YouTube / YT Music playlists preserve exact videoId, title, artist, duration & thumbnail without searching!
+            if is_direct_youtube {
+                if let Some(vid) = track
+                    .source_id
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix("yt:"))
+                    .filter(|s| s.len() == 11)
+                {
+                    let direct_item = SongItem {
+                        id: vid.to_string(),
+                        video_id: vid.to_string(),
+                        title: track.title.clone(),
+                        artists: if track.artist.trim().is_empty() {
+                            vec![]
+                        } else {
+                            vec![crate::models::Artist {
+                                name: track.artist.trim().to_string(),
+                                id: None,
+                            }]
+                        },
+                        album: None,
+                        duration: track
+                            .duration_ms
+                            .map(|ms| (ms as f64 / 1000.0).round() as i64),
+                        duration_text: None,
+                        music_video_type: None,
+                        is_video_song: false,
+                        thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg")),
+                        explicit: false,
+                        share_link: format!("https://music.youtube.com/watch?v={vid}"),
+                        author: None,
+                        source: Some("ytm_song".to_string()),
+                    };
+                    matched_count += 1;
+                    matched_songs.push(Self::build_imported_db_song(track, direct_item));
+                    continue;
+                }
+            }
+
             let matched_item = {
                 let mut m = self.matcher.lock().await;
                 m.match_track(inner, track).await
@@ -2396,6 +2449,38 @@ impl MusicImportService {
             if let Some(item) = matched_item {
                 matched_count += 1;
                 matched_songs.push(Self::build_imported_db_song(track, item));
+            } else if parsed.platform.as_deref() == Some("soundcloud") {
+                if let Some(sc_sid) = track
+                    .source_id
+                    .as_deref()
+                    .filter(|s| soundcloud::is_soundcloud_id(s))
+                {
+                    let sc_item = SongItem {
+                        id: sc_sid.to_string(),
+                        video_id: sc_sid.to_string(),
+                        title: track.title.clone(),
+                        artists: vec![crate::models::Artist {
+                            name: track.artist.clone(),
+                            id: None,
+                        }],
+                        album: None,
+                        duration: track
+                            .duration_ms
+                            .map(|ms| (ms as f64 / 1000.0).round() as i64),
+                        duration_text: None,
+                        music_video_type: Some("SOUNDCLOUD_TRACK".to_string()),
+                        is_video_song: false,
+                        thumbnail: track.thumbnail_url.clone(),
+                        explicit: false,
+                        share_link: "https://soundcloud.com".to_string(),
+                        author: Some(track.artist.clone()),
+                        source: Some("soundcloud".to_string()),
+                    };
+                    matched_count += 1;
+                    matched_songs.push(Self::build_imported_db_song(track, sc_item));
+                } else {
+                    unmatched_tracks.push(track.clone());
+                }
             } else {
                 unmatched_tracks.push(track.clone());
             }
@@ -2431,7 +2516,7 @@ impl MusicImportService {
                 }
                 None => db.create_playlist(
                     &parsed.title,
-                    Some(&format!("Nhập từ Spotify ({})", parsed.import_type)),
+                    Some(&format!("{platform_desc} ({})", parsed.import_type)),
                     parsed.cover_url.as_deref(),
                     None,
                 )?,

@@ -11,10 +11,40 @@ import {
   type DiscordRpcStatus,
   type DownloadedTrack,
   type DownloadProgressEvent,
+  type PlaylistTransition,
+  type FloatingLyricsWindowState,
 } from "../types.ts";
 import { extractDominantColor, DEFAULT_COLOR, type ExtractedColor } from "../utils/colorExtractor.ts";
 import { findAutoplayRecommendation } from "../utils/smartAutoplay.ts";
 import { getPreferredThumbnailUrl, syncLocalCoverCache } from "../components/TrackThumbnail.tsx";
+import {
+  AudioFxEngine,
+  DEFAULT_AUDIO_FX_STATE,
+  EQ_PRESETS,
+  readAudioFxState,
+  saveAudioFxState,
+  sanitizeAudioFxState,
+  type AudioFxState,
+} from "../audio/audioFxEngine.ts";
+import {
+  evaluateTransitionGains,
+  normalizeTransitionCurve,
+  type TransitionCurve,
+} from "../audio/transitionCurves.ts";
+import {
+  normalizeLyricsFontFamily,
+  type LyricsFontFamily,
+} from "../utils/lyricsTypography.ts";
+import {
+  classifyAudioOutputKind,
+  enumerateAudioOutputs,
+  matchSavedOutputDevice,
+  readSavedOutputDevice,
+  saveOutputDevice,
+  type AudioOutputDevice,
+  type AudioOutputKind,
+  type AudioOutputPermissionError,
+} from "../audio/audioOutput.ts";
 
 export type DeckId = "A" | "B";
 
@@ -63,8 +93,14 @@ export interface AppSettings {
   typewriterLyrics: boolean;
   crossfadeEnabled: boolean;
   crossfadeDuration: number;
+  crossfadeCurve: TransitionCurve;
   autoplayEnabled: boolean;
   discordRpcEnabled: boolean;
+  visualizerEnabled: boolean;
+  lyricsFontFamily: LyricsFontFamily;
+  lyricsFontSize: number;
+  lyricsInactiveOpacity: number;
+  lyricsActiveGlow: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -78,8 +114,14 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   typewriterLyrics: true,
   crossfadeEnabled: true,
   crossfadeDuration: 6,
+  crossfadeCurve: "equal-power",
   autoplayEnabled: true,
   discordRpcEnabled: true,
+  visualizerEnabled: true,
+  lyricsFontFamily: "sans",
+  lyricsFontSize: 20,
+  lyricsInactiveOpacity: 0.35,
+  lyricsActiveGlow: true,
 };
 
 const SETTINGS_STORAGE_KEY = "tay_music_settings";
@@ -91,6 +133,36 @@ function clampCrossfadeDuration(val: unknown, fallback = DEFAULT_APP_SETTINGS.cr
   return Math.max(0, Math.min(12, Math.round(num)));
 }
 
+function clampLyricsFontSize(val: unknown, fallback = DEFAULT_APP_SETTINGS.lyricsFontSize): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(16, Math.min(34, Math.round(num)));
+}
+
+function clampLyricsInactiveOpacity(
+  val: unknown,
+  fallback = DEFAULT_APP_SETTINGS.lyricsInactiveOpacity
+): number {
+  const num = Number(val);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(0.15, Math.min(0.65, Math.round(num * 100) / 100));
+}
+
+const LONG_TRACK_LYRICS_SKIP_SEC = 20 * 60;
+
+function getTrackDurationSec(song: Song): number {
+  if (typeof song.duration === "number" && Number.isFinite(song.duration) && song.duration > 0) {
+    return song.duration;
+  }
+  const text = song.durationText?.trim();
+  if (!text) return 0;
+  const parts = text.split(":").map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
 function readAppSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -100,6 +172,18 @@ function readAppSettings(): AppSettings {
       ...DEFAULT_APP_SETTINGS,
       ...parsed,
       crossfadeDuration: clampCrossfadeDuration(parsed?.crossfadeDuration),
+      crossfadeCurve: normalizeTransitionCurve(parsed?.crossfadeCurve),
+      lyricsFontFamily: normalizeLyricsFontFamily(parsed?.lyricsFontFamily),
+      lyricsFontSize: clampLyricsFontSize(parsed?.lyricsFontSize),
+      lyricsInactiveOpacity: clampLyricsInactiveOpacity(parsed?.lyricsInactiveOpacity),
+      visualizerEnabled:
+        parsed?.visualizerEnabled === undefined
+          ? DEFAULT_APP_SETTINGS.visualizerEnabled
+          : Boolean(parsed.visualizerEnabled),
+      lyricsActiveGlow:
+        parsed?.lyricsActiveGlow === undefined
+          ? DEFAULT_APP_SETTINGS.lyricsActiveGlow
+          : Boolean(parsed.lyricsActiveGlow),
     };
   } catch {
     return DEFAULT_APP_SETTINGS;
@@ -109,10 +193,20 @@ function readAppSettings(): AppSettings {
 function buildStreamInfo(playback: any): StreamInfo | null {
   if (!playback?.format) return null;
   if (playback.streamClient === "LOCAL" || playback.format?.isLocal) {
-    const mime = String(playback.format.mimeType || "");
-    const extLabel = mime.includes("mpeg") ? "MP3" : mime.includes("webm") ? "OPUS" : "M4A";
+    const mime = String(playback.format.mimeType || "").toLowerCase();
+    const extLabel = mime.includes("flac")
+      ? "FLAC"
+      : mime.includes("wav")
+        ? "WAV"
+        : mime.includes("ogg") || mime.includes("opus")
+          ? "OGG"
+          : mime.includes("mpeg")
+            ? "MP3"
+            : mime.includes("webm")
+              ? "OPUS"
+              : "M4A";
     return {
-      bitrate: 160,
+      bitrate: playback.format.bitrate ? Math.round(playback.format.bitrate / 1000) : 320,
       mimeType: mime,
       client: "LOCAL",
       codec: extLabel,
@@ -154,7 +248,7 @@ function resolveNextQueueTarget(
   const isPlayable = (s: Song) => {
     if (!offlineDownloadedIds) return true;
     const vid = (s.videoId || s.id || "").trim();
-    return offlineDownloadedIds.has(vid);
+    return vid.startsWith("local:") || offlineDownloadedIds.has(vid);
   };
 
   if (curShuffle) {
@@ -197,6 +291,14 @@ interface DeckSlot {
   hls: Hls | null;
 }
 
+interface TransitionPlan {
+  isCustom: boolean;
+  fadeOutBeforeEndSec: number;
+  entryOffsetSec: number;
+  overlapSec: number;
+  curve: TransitionCurve;
+}
+
 interface PreloadedTrack {
   gen: number;
   forSongId: string;
@@ -206,6 +308,7 @@ interface PreloadedTrack {
   standbyDeckId: DeckId;
   status: "loading" | "ready" | "error";
   lyricsPromise: Promise<LyricsData | null>;
+  plan: TransitionPlan | null;
 }
 
 interface CrossfadeRuntime {
@@ -217,6 +320,7 @@ interface CrossfadeRuntime {
   elapsedMs: number;
   lastFrameMs: number | null;
   paused: boolean;
+  curve: TransitionCurve;
   preload: PreloadedTrack | null;
 }
 
@@ -259,8 +363,39 @@ interface PlayerContextType {
   quickSwitchTarget: { song: Song; playlistId?: string | null } | null;
   lastSwitchedVersion: { oldId: string; newSong: Song; playlistId?: string | null; ts: number } | null;
   activePlaylistId: string | null;
+  audioFx: AudioFxState;
+  floatingLyricsState: FloatingLyricsWindowState;
+  outputDevices: AudioOutputDevice[];
+  defaultOutputLabel: string | null;
+  selectedOutputDeviceId: string;
+  selectedOutputDeviceLabel: string;
+  selectedOutputDeviceKind: AudioOutputKind;
+  outputPermissionError: AudioOutputPermissionError;
+  isRefreshingOutputs: boolean;
 
   getCurrentTime: () => number;
+  setOutputDevice: (
+    deviceId: string,
+    label?: string,
+    options?: { silent?: boolean }
+  ) => Promise<boolean>;
+  refreshOutputDevices: (unlockWithMic?: boolean) => Promise<void>;
+  getAnalyserNode: () => AnalyserNode | null;
+  getSpectrumAnalyser: () => AnalyserNode | null;
+  getChannelAnalysers: () => { left: AnalyserNode; right: AnalyserNode } | null;
+  setTempAudioBypass: (bypass: boolean) => void;
+  updateAudioFx: (patch: Partial<AudioFxState> | AudioFxState) => void;
+  applyEqPreset: (presetId: string) => void;
+  resetAudioFx: () => void;
+  toggleFloatingLyrics: (forceVisible?: boolean) => Promise<void>;
+  setFloatingLyricsLock: (locked: boolean) => Promise<void>;
+  previewPlaylistTransition: (
+    playlistId: string,
+    fromSong: Song,
+    toSong: Song,
+    draft: PlaylistTransition,
+    playlistSongs?: Song[]
+  ) => Promise<void>;
   playSong: (song: Song, newQueue?: Song[], sourcePlaylistId?: string | null) => Promise<void>;
   resumePlayback: () => Promise<void>;
   togglePlay: () => void;
@@ -291,6 +426,7 @@ interface PlayerContextType {
   downloadTrack: (song: Song) => Promise<void>;
   cancelDownload: (videoId: string) => Promise<void>;
   deleteDownloadedTrack: (videoId: string) => Promise<void>;
+  selectLyrics: (next: LyricsData) => Promise<void>;
   replaceSongVersion: (
     oldSongId: string,
     newSong: Song,
@@ -361,6 +497,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (patch.crossfadeDuration !== undefined) {
         merged.crossfadeDuration = clampCrossfadeDuration(patch.crossfadeDuration, prev.crossfadeDuration);
       }
+      if (patch.crossfadeCurve !== undefined) {
+        merged.crossfadeCurve = normalizeTransitionCurve(patch.crossfadeCurve);
+      }
+      if (patch.lyricsFontFamily !== undefined) {
+        merged.lyricsFontFamily = normalizeLyricsFontFamily(patch.lyricsFontFamily);
+      }
+      if (patch.lyricsFontSize !== undefined) {
+        merged.lyricsFontSize = clampLyricsFontSize(patch.lyricsFontSize, prev.lyricsFontSize);
+      }
+      if (patch.lyricsInactiveOpacity !== undefined) {
+        merged.lyricsInactiveOpacity = clampLyricsInactiveOpacity(
+          patch.lyricsInactiveOpacity,
+          prev.lyricsInactiveOpacity
+        );
+      }
       try {
         localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(merged));
       } catch {}
@@ -404,6 +555,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     ts: number;
   } | null>(null);
   const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null);
+  const [audioFx, setAudioFx] = useState<AudioFxState>(() => readAudioFxState());
+  const [floatingLyricsState, setFloatingLyricsState] = useState<FloatingLyricsWindowState>({
+    visible: false,
+    locked: false,
+  });
 
   // Load saved resume progress on launch (respecting settings.saveLastState)
   useEffect(() => {
@@ -484,8 +640,162 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     elapsedMs: 0,
     lastFrameMs: null,
     paused: false,
+    curve: "equal-power",
     preload: null,
   });
+
+  const fxEngineRef = useRef<AudioFxEngine | null>(null);
+  const audioFxRef = useRef<AudioFxState>(audioFx);
+  const playlistTransitionsRef = useRef<Map<string, PlaylistTransition>>(new Map());
+  const previewTransitionRef = useRef<PlaylistTransition | null>(null);
+  const startingPreviewRef = useRef<boolean>(false);
+  const lastFloatingSyncKeyRef = useRef<string>("");
+
+  const initialSavedOutput = useMemo(() => readSavedOutputDevice(), []);
+  const [outputDevices, setOutputDevices] = useState<AudioOutputDevice[]>([]);
+  const [defaultOutputLabel, setDefaultOutputLabel] = useState<string | null>(null);
+  const [selectedOutputDeviceId, setSelectedOutputDeviceId] = useState<string>(initialSavedOutput.deviceId);
+  const [selectedOutputDeviceLabel, setSelectedOutputDeviceLabel] = useState<string>(initialSavedOutput.label);
+  const [outputPermissionError, setOutputPermissionError] = useState<AudioOutputPermissionError>(null);
+  const [isRefreshingOutputs, setIsRefreshingOutputs] = useState<boolean>(false);
+
+  const selectedOutputIdRef = useRef<string>(initialSavedOutput.deviceId);
+  const selectedOutputLabelRef = useRef<string>(initialSavedOutput.label);
+
+  const selectedOutputDeviceKind: AudioOutputKind = useMemo(() => {
+    if (!selectedOutputDeviceId) return "default";
+    const found = outputDevices.find((d) => d.deviceId === selectedOutputDeviceId);
+    return found?.kind ?? classifyAudioOutputKind(selectedOutputDeviceLabel, false);
+  }, [selectedOutputDeviceId, selectedOutputDeviceLabel, outputDevices]);
+
+  const updateAudioFx = useCallback((patch: Partial<AudioFxState> | AudioFxState) => {
+    setAudioFx((prev) => {
+      const next = sanitizeAudioFxState({ ...prev, ...patch });
+      audioFxRef.current = next;
+      saveAudioFxState(next);
+      return next;
+    });
+  }, []);
+
+  const applyEqPreset = useCallback((presetId: string) => {
+    const preset = EQ_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    setAudioFx((prev) => {
+      const next = sanitizeAudioFxState({
+        ...prev,
+        eq: { ...prev.eq, enabled: true, preset: preset.id, gains: [...preset.gains] },
+      });
+      audioFxRef.current = next;
+      saveAudioFxState(next);
+      return next;
+    });
+  }, []);
+
+  const resetAudioFx = useCallback(() => {
+    const next = sanitizeAudioFxState(DEFAULT_AUDIO_FX_STATE);
+    audioFxRef.current = next;
+    saveAudioFxState(next);
+    setAudioFx(next);
+  }, []);
+
+  const getAnalyserNode = useCallback(() => {
+    return fxEngineRef.current?.getAnalyser() ?? null;
+  }, []);
+
+  const getSpectrumAnalyser = useCallback(() => {
+    return fxEngineRef.current?.getSpectrumAnalyser() ?? null;
+  }, []);
+
+  const getChannelAnalysers = useCallback(() => {
+    return fxEngineRef.current?.getChannelAnalysers() ?? null;
+  }, []);
+
+  const setTempAudioBypass = useCallback((bypass: boolean) => {
+    fxEngineRef.current?.setTempBypass(bypass);
+  }, []);
+
+  // Keep Web Audio FX bus synchronized with FX settings & loudness toggle
+  useEffect(() => {
+    audioFxRef.current = audioFx;
+    fxEngineRef.current?.applyState(audioFx, settings.evenOutVolume);
+  }, [audioFx, settings.evenOutVolume]);
+
+  // Load saved per-pair transitions whenever active playlist changes
+  const reloadPlaylistTransitions = useCallback(async (plId: string | null) => {
+    if (!plId || !window.mochyApi?.getPlaylistTransitions) {
+      playlistTransitionsRef.current = new Map();
+      return;
+    }
+    try {
+      const list = await window.mochyApi.getPlaylistTransitions(plId);
+      const map = new Map<string, PlaylistTransition>();
+      for (const item of list || []) {
+        map.set(`${item.fromTrackId}::${item.toTrackId}`, item);
+      }
+      playlistTransitionsRef.current = map;
+    } catch {
+      playlistTransitionsRef.current = new Map();
+    }
+  }, []);
+
+  useEffect(() => {
+    void reloadPlaylistTransitions(activePlaylistId);
+    const onTransitionsChanged = (e: Event) => {
+      const detail = (e as CustomEvent<{ playlistId?: string }>).detail;
+      if (!detail?.playlistId || detail.playlistId === activePlaylistIdRef.current) {
+        void reloadPlaylistTransitions(activePlaylistIdRef.current);
+      }
+    };
+    window.addEventListener("tay-transitions-changed", onTransitionsChanged);
+    return () => window.removeEventListener("tay-transitions-changed", onTransitionsChanged);
+  }, [activePlaylistId, reloadPlaylistTransitions]);
+
+  const resolveTransitionPlan = useCallback(
+    (fromSongId: string, toSongId: string | null): TransitionPlan | null => {
+      if (!fromSongId) return null;
+
+      if (toSongId) {
+        const preview = previewTransitionRef.current;
+        if (
+          preview &&
+          preview.fromTrackId === fromSongId &&
+          preview.toTrackId === toSongId
+        ) {
+          return {
+            isCustom: true,
+            fadeOutBeforeEndSec: preview.fadeOutBeforeEndSec,
+            entryOffsetSec: preview.entryOffsetSec,
+            overlapSec: preview.overlapSec,
+            curve: normalizeTransitionCurve(preview.curve),
+          };
+        }
+
+        const custom = playlistTransitionsRef.current.get(`${fromSongId}::${toSongId}`);
+        if (custom) {
+          return {
+            isCustom: true,
+            fadeOutBeforeEndSec: custom.fadeOutBeforeEndSec,
+            entryOffsetSec: custom.entryOffsetSec,
+            overlapSec: custom.overlapSec,
+            curve: normalizeTransitionCurve(custom.curve),
+          };
+        }
+      }
+
+      const s = settingsRef.current;
+      if (!s.crossfadeEnabled) return null;
+      const cfSec = clampCrossfadeDuration(s.crossfadeDuration, 0);
+      if (cfSec <= 0) return null;
+      return {
+        isCustom: false,
+        fadeOutBeforeEndSec: cfSec,
+        entryOffsetSec: 0,
+        overlapSec: cfSec,
+        curve: normalizeTransitionCurve(s.crossfadeCurve),
+      };
+    },
+    []
+  );
 
   const getMasterGain = useCallback(() => {
     if (isMutedRef.current) return 0;
@@ -584,6 +894,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
 
       if (autoPlay) {
+        fxEngineRef.current?.resumeIfNeeded();
         const playPromise = deck.audio.play();
         if (playPromise !== undefined) {
           await playPromise;
@@ -680,10 +991,10 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const outgoing = decksRef.current[cf.outgoingDeckId];
       const incoming = decksRef.current[cf.incomingDeckId];
 
-      // Equal-Power Crossfade curve: preserves perceived loudness at midpoint (~0.707 * gain each)
-      outgoing.audio.volume = Math.max(0, Math.min(1, Math.cos((clamped * Math.PI) / 2) * gain));
+      const { outGain, inGain } = evaluateTransitionGains(cf.curve, clamped);
+      outgoing.audio.volume = Math.max(0, Math.min(1, outGain * gain));
       outgoing.audio.muted = isMutedRef.current;
-      incoming.audio.volume = Math.max(0, Math.min(1, Math.sin((clamped * Math.PI) / 2) * gain));
+      incoming.audio.volume = Math.max(0, Math.min(1, inGain * gain));
       incoming.audio.muted = isMutedRef.current;
     },
     [getMasterGain]
@@ -707,9 +1018,18 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   }, [settings, volume, isMuted, applyCrossfadeVolumes, getMasterGain]);
 
-  // Cancel active crossfade or stale preload when crossfade settings / repeat mode disable it
+  // Cancel active crossfade or stale preload when repeatMode === "one" or both global & custom transitions are disabled
   useEffect(() => {
-    if (!settings.crossfadeEnabled || settings.crossfadeDuration <= 0 || repeatMode === "one") {
+    if (repeatMode === "one") {
+      cancelCrossfade();
+      clearStandbyPreload();
+      return;
+    }
+    if (
+      (!settings.crossfadeEnabled || settings.crossfadeDuration <= 0) &&
+      playlistTransitionsRef.current.size === 0 &&
+      !previewTransitionRef.current
+    ) {
       cancelCrossfade();
       clearStandbyPreload();
     }
@@ -824,6 +1144,183 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       setInfoToast(null);
     }, 3500);
   }, []);
+
+  const applySinkToAudioAndDecks = useCallback(
+    async (deviceId: string): Promise<{ ok: boolean; error?: string }> => {
+      const target = (deviceId || "").trim();
+      let engineResult: { ok: boolean; error?: string } = { ok: true };
+
+      if (fxEngineRef.current) {
+        engineResult = await fxEngineRef.current.setSinkId(target);
+      }
+
+      if (decksRef.current) {
+        for (const deck of [decksRef.current.A, decksRef.current.B]) {
+          const el = deck.audio as any;
+          if (typeof el.setSinkId === "function") {
+            try {
+              await el.setSinkId(target);
+            } catch {}
+          }
+        }
+      }
+
+      return engineResult;
+    },
+    []
+  );
+
+  const setOutputDevice = useCallback(
+    async (
+      deviceId: string,
+      label = "",
+      options?: { silent?: boolean }
+    ): Promise<boolean> => {
+      let targetId = (deviceId || "").trim();
+      let resolvedLabel = (label || "").trim();
+
+      if (!targetId) {
+        await applySinkToAudioAndDecks("");
+        selectedOutputIdRef.current = "";
+        selectedOutputLabelRef.current = "";
+        setSelectedOutputDeviceId("");
+        setSelectedOutputDeviceLabel("");
+        saveOutputDevice("", "");
+        if (!options?.silent) {
+          showInfoToast("Đã chuyển âm thanh về Mặc định hệ thống");
+        }
+        return true;
+      }
+
+      let res = await applySinkToAudioAndDecks(targetId);
+
+      // Handle transient hash/permission cache mismatch by re-enumerating once
+      if (!res.ok) {
+        try {
+          const fresh = await enumerateAudioOutputs(false);
+          setOutputDevices(fresh.devices);
+          setDefaultOutputLabel(fresh.defaultSystemLabel);
+          const matched = matchSavedOutputDevice(fresh.devices, targetId, resolvedLabel);
+          if (matched) {
+            targetId = matched.deviceId;
+            resolvedLabel = matched.label;
+            res = await applySinkToAudioAndDecks(targetId);
+          }
+        } catch {}
+      }
+
+      if (!res.ok) {
+        await applySinkToAudioAndDecks("");
+        selectedOutputIdRef.current = "";
+        selectedOutputLabelRef.current = "";
+        setSelectedOutputDeviceId("");
+        setSelectedOutputDeviceLabel("");
+        saveOutputDevice("", "");
+        if (!options?.silent) {
+          showInfoToast("Không thể chuyển sang thiết bị này, đã giữ loa mặc định");
+        }
+        return false;
+      }
+
+      if (!resolvedLabel) {
+        resolvedLabel = targetId;
+      }
+      selectedOutputIdRef.current = targetId;
+      selectedOutputLabelRef.current = resolvedLabel;
+      setSelectedOutputDeviceId(targetId);
+      setSelectedOutputDeviceLabel(resolvedLabel);
+      saveOutputDevice(targetId, resolvedLabel);
+
+      if (!options?.silent) {
+        showInfoToast(`Đã chuyển âm thanh sang: ${resolvedLabel}`);
+      }
+      return true;
+    },
+    [applySinkToAudioAndDecks, showInfoToast]
+  );
+
+  const refreshOutputDevices = useCallback(
+    async (unlockWithMic = false): Promise<void> => {
+      setIsRefreshingOutputs(true);
+      try {
+        const res = await enumerateAudioOutputs(unlockWithMic);
+        setOutputDevices(res.devices);
+        setDefaultOutputLabel(res.defaultSystemLabel);
+        setOutputPermissionError(res.permissionError);
+
+        const curId = selectedOutputIdRef.current;
+        const curLabel = selectedOutputLabelRef.current;
+        if (curId) {
+          if (res.devices.length > 0) {
+            const matched = matchSavedOutputDevice(res.devices, curId, curLabel);
+            if (!matched) {
+              await setOutputDevice("", "", { silent: true });
+              showInfoToast("Thiết bị phát đã ngắt kết nối, đã chuyển về loa mặc định");
+            } else if (matched.deviceId !== curId) {
+              await setOutputDevice(matched.deviceId, matched.label, { silent: true });
+            }
+          } else if (!res.needsPermission) {
+            await setOutputDevice("", "", { silent: true });
+            showInfoToast("Thiết bị phát đã ngắt kết nối, đã chuyển về loa mặc định");
+          }
+        }
+      } finally {
+        setIsRefreshingOutputs(false);
+      }
+    },
+    [setOutputDevice, showInfoToast]
+  );
+
+  // Restore saved audio output on startup and handle hot-plug devicechange events
+  useEffect(() => {
+    let disposed = false;
+    let debounceTimer: number | null = null;
+
+    const restoreSavedOutput = async () => {
+      try {
+        const res = await enumerateAudioOutputs(false);
+        if (disposed) return;
+        setOutputDevices(res.devices);
+        setDefaultOutputLabel(res.defaultSystemLabel);
+        setOutputPermissionError(res.permissionError);
+
+        const saved = readSavedOutputDevice();
+        if (saved.deviceId || saved.label) {
+          const matched = matchSavedOutputDevice(res.devices, saved.deviceId, saved.label);
+          if (matched) {
+            await setOutputDevice(matched.deviceId, matched.label, { silent: true });
+          } else if (res.devices.length > 0 || !res.needsPermission) {
+            await setOutputDevice("", "", { silent: true });
+          }
+        }
+      } catch {}
+    };
+
+    const initTimer = window.setTimeout(() => {
+      void restoreSavedOutput();
+    }, 150);
+
+    const onDeviceChange = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        void refreshOutputDevices(false);
+      }, 250);
+    };
+
+    navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
+
+    return () => {
+      disposed = true;
+      window.clearTimeout(initTimer);
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
+    };
+  }, [refreshOutputDevices, setOutputDevice]);
 
   const refreshDownloadedTracks = useCallback(async () => {
     if (!window.mochyApi?.getDownloadedTracks) return;
@@ -1026,6 +1523,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       api.getDiscordRpcStatus?.().then(setDiscordStatus).catch(() => {});
     }
     const handleUnload = () => {
+      const song = currentSongRef.current;
+      const playedSecs = playedSecondsRef.current;
+      if (song && playedSecs >= 5) {
+        playedSecondsRef.current = 0;
+        api.addHistory?.(song.id, playedSecs, song).catch?.(() => {});
+      }
       api.clearDiscordPresence?.().catch(() => {});
     };
     window.addEventListener("beforeunload", handleUnload);
@@ -1072,9 +1575,11 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const recordHistory = useCallback(() => {
     const song = currentSongRef.current;
-    if (song && playedSecondsRef.current >= 5) {
+    const playedSecs = playedSecondsRef.current;
+    if (song && playedSecs >= 5) {
+      playedSecondsRef.current = 0;
       if (window.mochyApi) {
-        window.mochyApi.addHistory(song.id, playedSecondsRef.current, song);
+        window.mochyApi.addHistory(song.id, playedSecs, song);
       }
       lastRecordedSongIdRef.current = song.id;
     }
@@ -1091,6 +1596,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     cf.active = false;
     cf.paused = false;
     cf.lastFrameMs = null;
+    previewTransitionRef.current = null;
 
     const preload = cf.preload;
     cf.preload = null;
@@ -1174,10 +1680,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const incoming = decksRef.current[preload.standbyDeckId];
       if (outgoing.id === incoming.id || outgoing.audio.paused) return;
 
-      const cfSec = getEffectiveCrossfadeSec();
-      if (cfSec <= 0) return;
+      const plan =
+        preload.plan ??
+        resolveTransitionPlan(currentSongRef.current?.id || "", preload.song.id);
+      if (!plan || plan.overlapSec <= 0) return;
 
-      const fadeDurationSec = Math.max(0.8, Math.min(cfSec, remainingSec));
+      const fadeDurationSec = Math.max(0.5, Math.min(plan.overlapSec, remainingSec));
 
       cf.active = true;
       cf.outgoingDeckId = outgoing.id;
@@ -1186,14 +1694,23 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cf.elapsedMs = 0;
       cf.lastFrameMs = performance.now();
       cf.paused = false;
+      cf.curve = plan.curve;
       cf.preload = preload;
       setIsCrossfading(true);
 
-      incoming.audio.currentTime = 0;
+      const durIn = Number.isFinite(incoming.audio.duration) ? incoming.audio.duration : 0;
+      const clampedEntry =
+        durIn > 4
+          ? Math.max(0, Math.min(plan.entryOffsetSec, durIn - 2))
+          : Math.max(0, plan.entryOffsetSec);
+      try {
+        incoming.audio.currentTime = clampedEntry;
+      } catch {}
       incoming.audio.volume = 0;
       incoming.audio.muted = isMutedRef.current;
 
       try {
+        fxEngineRef.current?.resumeIfNeeded();
         const playPromise = incoming.audio.play();
         if (playPromise !== undefined) {
           await playPromise;
@@ -1242,8 +1759,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       cancelCrossfade,
       clearStandbyPreload,
       finishCrossfade,
-      getEffectiveCrossfadeSec,
       resetDeck,
+      resolveTransitionPlan,
     ]
   );
 
@@ -1268,6 +1785,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       if (!isValidTrackId(nextRawId)) return;
 
       const cleanNextId = nextRawId.trim();
+      const plan = resolveTransitionPlan(forSongId, cleanNextId);
+      if (!plan) return;
+
       const nextSongObj: Song = {
         ...target.song,
         id: cleanNextId,
@@ -1279,9 +1799,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       const gen = ++preloadGenRef.current;
 
       const artist = nextSongObj.artists[0]?.name || "";
-      const lyricsPromise = window.mochyApi
-        .getLyrics(nextSongObj.title, artist, nextSongObj.duration ?? undefined, cleanNextId, !isOnlineRef.current)
-        .catch(() => null);
+      const skipPreloadLyrics = getTrackDurationSec(nextSongObj) > LONG_TRACK_LYRICS_SKIP_SEC;
+      const lyricsPromise = skipPreloadLyrics
+        ? Promise.resolve(null)
+        : window.mochyApi
+            .getLyrics(nextSongObj.title, artist, nextSongObj.duration ?? undefined, cleanNextId, !isOnlineRef.current)
+            .catch(() => null);
 
       const entry: PreloadedTrack = {
         gen,
@@ -1292,6 +1815,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         standbyDeckId,
         status: "loading",
         lyricsPromise,
+        plan,
       };
       preloadRef.current = entry;
 
@@ -1306,7 +1830,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
           playback = await window.mochyApi.getLocalPlayback(cleanNextId);
         }
         if (!playback?.streamUrl) {
-          if (!isOnlineRef.current) {
+          if (!isOnlineRef.current && !cleanNextId.startsWith("local:")) {
             if (preloadRef.current === entry) preloadRef.current = null;
             return;
           }
@@ -1358,6 +1882,9 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const loadAndPlay = useCallback(
     async (song: Song) => {
       cancelCrossfadeAndPreload();
+      if (!startingPreviewRef.current) {
+        previewTransitionRef.current = null;
+      }
 
       const targetVideoId = (song as any)?.videoId || song?.id || (song as any)?.browseId;
       if (!isValidTrackId(targetVideoId)) {
@@ -1405,7 +1932,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       }
       if (loadGenRef.current !== myGen) return;
 
-      if (!localPlayback?.streamUrl && !isOnlineRef.current) {
+      if (!localPlayback?.streamUrl && !isOnlineRef.current && !cleanId.startsWith("local:")) {
         setIsLoadingStream(false);
         setIsPlaying(false);
         showInfoToast("Bài hát này chưa được tải xuống, cần kết nối mạng để phát");
@@ -1488,21 +2015,23 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         }
       }
 
-      // 2. Fetch lyrics concurrently
-      try {
-        const artist = validSong.artists[0]?.name || "";
-        const result = await window.mochyApi.getLyrics(
-          validSong.title,
-          artist,
-          validSong.duration ?? undefined,
-          cleanId,
-          !isOnlineRef.current
-        );
-        if (loadGenRef.current === myGen && result) {
-          setLyricsData(result);
+      // 2. Fetch lyrics concurrently (skip long mixes > 20m to avoid bogus matches & wasted requests)
+      if (getTrackDurationSec(validSong) <= LONG_TRACK_LYRICS_SKIP_SEC) {
+        try {
+          const artist = validSong.artists[0]?.name || "";
+          const result = await window.mochyApi.getLyrics(
+            validSong.title,
+            artist,
+            validSong.duration ?? undefined,
+            cleanId,
+            !isOnlineRef.current
+          );
+          if (loadGenRef.current === myGen && result) {
+            setLyricsData(result);
+          }
+        } catch (err) {
+          console.warn("Failed to load lyrics:", err);
         }
-      } catch (err) {
-        console.warn("Failed to load lyrics:", err);
       }
     },
     [attachStreamToDeck, cancelCrossfadeAndPreload, getMasterGain, recordHistory, tripBotCircuitBreaker]
@@ -1674,15 +2203,30 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       } catch {}
     }
 
-    const cfSec = getEffectiveCrossfadeSec();
-    const dur = audio.duration;
     const song = currentSongRef.current;
+    const dur = audio.duration;
     if (!song || !Number.isFinite(dur) || dur <= 0 || audio.paused) {
       return;
     }
 
+    const offlineIds = !isOnlineRef.current
+      ? new Set(Object.keys(downloadedMapRef.current))
+      : null;
+    const nextTarget = resolveNextQueueTarget(
+      queueIndexRef.current,
+      queueRef.current,
+      repeatModeRef.current,
+      isShuffleRef.current,
+      offlineIds
+    );
+    const nextTargetId = nextTarget
+      ? ((nextTarget.song as any)?.videoId || nextTarget.song?.id || "").trim()
+      : null;
+    const plan = resolveTransitionPlan(song.id, nextTargetId);
+
     const remaining = dur - cur;
-    const autoplayLeadSec = Math.max(20, cfSec + PRELOAD_LEAD_SECONDS + 3);
+    const cfLead = plan ? plan.fadeOutBeforeEndSec : getEffectiveCrossfadeSec();
+    const autoplayLeadSec = Math.max(20, cfLead + PRELOAD_LEAD_SECONDS + 3);
 
     // 1. Smart Autoplay trigger (15-20s before end on final track when Repeat is OFF & Online)
     if (
@@ -1692,32 +2236,27 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       repeatModeRef.current === "off" &&
       remaining <= autoplayLeadSec &&
       remaining > 1.5 &&
-      resolveNextQueueTarget(
-        queueIndexRef.current,
-        queueRef.current,
-        repeatModeRef.current,
-        isShuffleRef.current
-      ) === null &&
+      nextTarget === null &&
       autoplayRequestForSongIdRef.current !== song.id &&
       !crossfadeRef.current.active
     ) {
       triggerSmartAutoplay(song, false);
     }
 
-    // 2. Crossfade scheduling (preload ~15s ahead, fade inside remaining <= cfSec)
+    // 2. Crossfade / Per-pair Custom Transition scheduling
     if (
       botCircuitBrokenRef.current ||
-      cfSec <= 0 ||
+      !plan ||
       repeatModeRef.current === "one" ||
-      dur < cfSec * 2
+      dur < Math.max(2, plan.fadeOutBeforeEndSec + 1.5)
     ) {
       return;
     }
 
     if (
       !crossfadeRef.current.active &&
-      remaining <= cfSec + PRELOAD_LEAD_SECONDS &&
-      remaining > cfSec * 0.45 &&
+      remaining <= plan.fadeOutBeforeEndSec + PRELOAD_LEAD_SECONDS &&
+      remaining > plan.overlapSec * 0.35 &&
       (!preloadRef.current || preloadRef.current.forSongId !== song.id)
     ) {
       preloadNextTrackOnStandby(song.id);
@@ -1725,7 +2264,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
     if (
       !crossfadeRef.current.active &&
-      remaining <= cfSec &&
+      remaining <= plan.fadeOutBeforeEndSec &&
       remaining > 0.2 &&
       preloadRef.current?.status === "ready" &&
       preloadRef.current.forSongId === song.id
@@ -1734,10 +2273,12 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     }
   };
 
-  // Initialize Dual Decks (Deck A & Deck B) ONCE for the app lifetime
+  // Initialize Dual Decks (Deck A & Deck B) & Web Audio FX Bus ONCE for the app lifetime
   useEffect(() => {
     const createDeck = (id: DeckId): DeckSlot => {
       const audio = new Audio();
+      // MUST set crossOrigin before assigning src so Web Audio MediaElementAudioSourceNode never outputs silence
+      audio.crossOrigin = "anonymous";
       audio.volume = id === "A" ? getMasterGain() : 0;
       audio.preload = "auto";
       return { id, audio, hls: null };
@@ -1748,6 +2289,15 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     decksRef.current = { A: deckA, B: deckB };
     activeDeckRef.current = "A";
     audioRef.current = deckA.audio;
+
+    try {
+      const fxEngine = new AudioFxEngine();
+      fxEngine.attachDecks(deckA.audio, deckB.audio);
+      fxEngine.applyState(audioFxRef.current, settingsRef.current.evenOutVolume);
+      fxEngineRef.current = fxEngine;
+    } catch (err) {
+      console.warn("[AudioFxEngine] Web Audio initialization fallback:", err);
+    }
 
     const bindDeckEvents = (deck: DeckSlot) => {
       const { audio } = deck;
@@ -1877,6 +2427,8 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       unbindB();
       resetDeck(deckA);
       resetDeck(deckB);
+      fxEngineRef.current?.dispose();
+      fxEngineRef.current = null;
       decksRef.current = null;
       audioRef.current = null;
     };
@@ -1957,6 +2509,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
         incoming.audio.pause();
         setIsPlaying(false);
       } else {
+        fxEngineRef.current?.resumeIfNeeded();
         cf.paused = false;
         cf.lastFrameMs = performance.now();
         outgoing.audio.play().catch(console.error);
@@ -1970,6 +2523,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     if (isPlaying) {
       activeAudio.pause();
     } else {
+      fxEngineRef.current?.resumeIfNeeded();
       activeAudio.play().catch(console.error);
     }
   };
@@ -2209,6 +2763,21 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setQuickSwitchTarget(null);
   }, []);
 
+  const selectLyrics = useCallback(async (next: LyricsData) => {
+    setLyricsData(next);
+    const cur = currentSongRef.current;
+    if (cur && window.mochyApi?.selectLyrics) {
+      const cleanId = (cur.videoId || cur.id || "").trim();
+      if (cleanId) {
+        try {
+          await window.mochyApi.selectLyrics(cleanId, next.lyrics, next.provider);
+        } catch (err) {
+          console.warn("[Lyrics] selectLyrics cache failed:", err);
+        }
+      }
+    }
+  }, []);
+
   const replaceSongVersion = useCallback(
     async (
       oldSongId: string,
@@ -2261,6 +2830,228 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     [loadAndPlay]
   );
 
+  const togglePlayRef = useRef<() => void>(() => {});
+  const nextSongRef = useRef<() => void>(() => {});
+  const prevSongRef = useRef<() => void>(() => {});
+  togglePlayRef.current = togglePlay;
+  nextSongRef.current = nextSong;
+  prevSongRef.current = prevSong;
+
+  const toggleFloatingLyrics = useCallback(async (forceVisible?: boolean) => {
+    const api = window.mochyApi;
+    if (!api?.toggleFloatingLyrics) return;
+    try {
+      const next = await api.toggleFloatingLyrics(forceVisible);
+      setFloatingLyricsState(next);
+      lastFloatingSyncKeyRef.current = "";
+    } catch (err) {
+      console.warn("[FloatingLyrics] Toggle failed:", err);
+    }
+  }, []);
+
+  const setFloatingLyricsLock = useCallback(async (locked: boolean) => {
+    const api = window.mochyApi;
+    if (!api?.setFloatingLyricsLock) return;
+    try {
+      const next = await api.setFloatingLyricsLock(locked);
+      setFloatingLyricsState(next);
+    } catch (err) {
+      console.warn("[FloatingLyrics] Set lock failed:", err);
+    }
+  }, []);
+
+  useEffect(() => {
+    const api = window.mochyApi;
+    if (!api) return;
+    api.getFloatingLyricsState?.().then(setFloatingLyricsState).catch(() => {});
+    const unlistenWindow = api.onFloatingLyricsWindowState?.((st) => {
+      setFloatingLyricsState(st);
+      if (st.visible) {
+        lastFloatingSyncKeyRef.current = "";
+      }
+    });
+    const unlistenControl = api.onFloatingLyricsControl?.((action) => {
+      if (action === "toggle-play") {
+        togglePlayRef.current();
+      } else if (action === "next") {
+        nextSongRef.current();
+      } else if (action === "prev") {
+        prevSongRef.current();
+      } else if (action === "close") {
+        void toggleFloatingLyrics(false);
+      }
+    });
+    return () => {
+      unlistenWindow?.();
+      unlistenControl?.();
+    };
+  }, [toggleFloatingLyrics]);
+
+  useEffect(() => {
+    const api = window.mochyApi;
+    if (!api?.syncFloatingLyrics) return;
+
+    const readOffsetForSong = (song: Song | null): number => {
+      if (!song) return 0;
+      const vid = (song.videoId || song.id || "").trim();
+      if (!vid) return 0;
+      try {
+        const raw = localStorage.getItem(`tay_music_lyric_offset:${vid}`);
+        if (!raw) return 0;
+        const parsed = parseFloat(raw);
+        return Number.isFinite(parsed) ? parsed : 0;
+      } catch {
+        return 0;
+      }
+    };
+
+    const pushSnapshot = () => {
+      const song = currentSong;
+      const lines = lyricsData?.parsed?.lines ?? [];
+      const synced = Boolean(lyricsData?.parsed?.isSynced && lines.length > 0);
+      let currentLine = "";
+      let nextLine = "";
+
+      if (song) {
+        if (synced) {
+          const curSec = audioRef.current?.currentTime ?? 0;
+          const offsetSec = readOffsetForSong(song);
+          const effectiveMs = (curSec + 1.0 + offsetSec) * 1000;
+          let low = 0;
+          let high = lines.length - 1;
+          let idx = -1;
+          while (low <= high) {
+            const mid = (low + high) >>> 1;
+            if (lines[mid].time <= effectiveMs) {
+              idx = mid;
+              low = mid + 1;
+            } else {
+              high = mid - 1;
+            }
+          }
+          if (idx >= 0) {
+            currentLine = lines[idx].text || "";
+            nextLine = lines[idx + 1]?.text || "";
+          } else {
+            currentLine = lines[0]?.text || song.title;
+            nextLine = lines[1]?.text || "";
+          }
+        } else {
+          currentLine = song.title;
+          nextLine = song.artists?.map((a) => a.name).join(", ") || "Tày Music";
+        }
+      } else {
+        currentLine = "Tày Music";
+        nextLine = "Chọn bài hát để hiện lời nổi";
+      }
+
+      const payload = {
+        currentLine,
+        nextLine,
+        songTitle: song?.title || "",
+        songArtist: song?.artists?.map((a) => a.name).join(", ") || "",
+        isPlaying,
+        hasSong: Boolean(song),
+        fontFamily: settings.lyricsFontFamily,
+        fontSize: settings.lyricsFontSize,
+        inactiveOpacity: settings.lyricsInactiveOpacity,
+        activeGlow: settings.lyricsActiveGlow,
+        accentHex: accentColor.hex,
+      };
+      const serialized = JSON.stringify(payload);
+      if (serialized === lastFloatingSyncKeyRef.current) return;
+      lastFloatingSyncKeyRef.current = serialized;
+      void api.syncFloatingLyrics(payload).catch(() => {});
+    };
+
+    pushSnapshot();
+    if (!floatingLyricsState.visible) return;
+    const timer = window.setInterval(pushSnapshot, 180);
+    return () => window.clearInterval(timer);
+  }, [
+    floatingLyricsState.visible,
+    currentSong,
+    lyricsData,
+    isPlaying,
+    settings.lyricsFontFamily,
+    settings.lyricsFontSize,
+    settings.lyricsInactiveOpacity,
+    settings.lyricsActiveGlow,
+    accentColor.hex,
+  ]);
+
+  const previewPlaylistTransition = useCallback(
+    async (
+      playlistId: string,
+      fromSong: Song,
+      toSong: Song,
+      draft: PlaylistTransition,
+      _playlistSongs?: Song[]
+    ) => {
+      const fromId = ((fromSong as any)?.videoId || fromSong?.id || "").trim();
+      const toId = ((toSong as any)?.videoId || toSong?.id || "").trim();
+      if (!isValidTrackId(fromId) || !isValidTrackId(toId)) return;
+
+      const cleanFrom: Song = { ...fromSong, id: fromId, videoId: fromId };
+      const cleanTo: Song = { ...toSong, id: toId, videoId: toId };
+      const normalizedDraft: PlaylistTransition = {
+        ...draft,
+        playlistId,
+        fromTrackId: fromId,
+        toTrackId: toId,
+      };
+
+      previewTransitionRef.current = normalizedDraft;
+      startingPreviewRef.current = true;
+      try {
+        setActivePlaylistId(playlistId);
+        activePlaylistIdRef.current = playlistId;
+        if (repeatModeRef.current === "one") {
+          setRepeatMode("off");
+          repeatModeRef.current = "off";
+        }
+        if (isShuffleRef.current) {
+          setIsShuffle(false);
+          isShuffleRef.current = false;
+        }
+        const previewQueue = [cleanFrom, cleanTo];
+        queueRef.current = previewQueue;
+        queueIndexRef.current = 0;
+        setQueue(previewQueue);
+        setQueueIndex(0);
+
+        await loadAndPlay(cleanFrom);
+      } finally {
+        startingPreviewRef.current = false;
+      }
+
+      // Wait briefly for metadata so we can seek cleanly to 5 seconds before fade-out start
+      let activeAudio = decksRef.current?.[activeDeckRef.current]?.audio;
+      for (let i = 0; i < 40; i++) {
+        if (currentSongRef.current?.id !== fromId) return;
+        activeAudio = decksRef.current?.[activeDeckRef.current]?.audio;
+        if (activeAudio && Number.isFinite(activeAudio.duration) && activeAudio.duration > 4) {
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+
+      if (!activeAudio || currentSongRef.current?.id !== fromId) return;
+      const dur =
+        Number.isFinite(activeAudio.duration) && activeAudio.duration > 0
+          ? activeAudio.duration
+          : cleanFrom.duration || 180;
+      const seekSec = Math.max(0, dur - normalizedDraft.fadeOutBeforeEndSec - 5);
+      activeAudio.currentTime = seekSec;
+      clearStandbyPreload();
+      preloadNextTrackOnStandby(fromId);
+      showInfoToast(
+        `Đang nghe thử chuyển bài sang "${cleanTo.title}" (${normalizedDraft.curve})`
+      );
+    },
+    [clearStandbyPreload, loadAndPlay, preloadNextTrackOnStandby, showInfoToast]
+  );
+
   const contextValue = useMemo<PlayerContextType>(
     () => ({
       audioRef,
@@ -2298,8 +3089,29 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       quickSwitchTarget,
       lastSwitchedVersion,
       activePlaylistId,
+      audioFx,
+      floatingLyricsState,
+      outputDevices,
+      defaultOutputLabel,
+      selectedOutputDeviceId,
+      selectedOutputDeviceLabel,
+      selectedOutputDeviceKind,
+      outputPermissionError,
+      isRefreshingOutputs,
 
       getCurrentTime,
+      setOutputDevice,
+      refreshOutputDevices,
+      getAnalyserNode,
+      getSpectrumAnalyser,
+      getChannelAnalysers,
+      setTempAudioBypass,
+      updateAudioFx,
+      applyEqPreset,
+      resetAudioFx,
+      toggleFloatingLyrics,
+      setFloatingLyricsLock,
+      previewPlaylistTransition,
       playSong,
       resumePlayback,
       togglePlay,
@@ -2330,6 +3142,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       downloadTrack,
       cancelDownload,
       deleteDownloadedTrack,
+      selectLyrics,
       replaceSongVersion,
     }),
     [
@@ -2367,7 +3180,28 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       quickSwitchTarget,
       lastSwitchedVersion,
       activePlaylistId,
+      audioFx,
+      floatingLyricsState,
+      outputDevices,
+      defaultOutputLabel,
+      selectedOutputDeviceId,
+      selectedOutputDeviceLabel,
+      selectedOutputDeviceKind,
+      outputPermissionError,
+      isRefreshingOutputs,
       getCurrentTime,
+      setOutputDevice,
+      refreshOutputDevices,
+      getAnalyserNode,
+      getSpectrumAnalyser,
+      getChannelAnalysers,
+      setTempAudioBypass,
+      updateAudioFx,
+      applyEqPreset,
+      resetAudioFx,
+      toggleFloatingLyrics,
+      setFloatingLyricsLock,
+      previewPlaylistTransition,
       seek,
       setIsLyricsOpen,
       setIsQueueOpen,
@@ -2383,6 +3217,7 @@ export const PlayerProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       downloadTrack,
       cancelDownload,
       deleteDownloadedTrack,
+      selectLyrics,
       replaceSongVersion,
     ]
   );

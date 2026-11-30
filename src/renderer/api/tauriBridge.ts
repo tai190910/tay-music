@@ -2,12 +2,20 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { isValidTrackId, type DiscordPresencePayload, type MochyApi } from "../types.ts";
+import {
+  isValidTrackId,
+  type DiscordPresencePayload,
+  type MochyApi,
+  type SearchFilterType,
+} from "../types.ts";
 
 export const tauriMochyApi: MochyApi = {
   // YouTube API
-  search: (query: string) => invoke("youtube_search", { query }),
+  search: (query: string, filter?: SearchFilterType) =>
+    invoke("youtube_search", { query, filter: filter ?? "all" }),
   searchSongs: (query: string) => invoke("youtube_search_songs", { query }),
+  getOnlinePlaylist: (browseId: string) =>
+    invoke("get_online_playlist", { browseId }),
   getStream: (rawVideoId: any, quality?: string) => {
     let videoId = "";
     if (typeof rawVideoId === "string") {
@@ -23,6 +31,22 @@ export const tauriMochyApi: MochyApi = {
   },
   getLyrics: (title: string, artist?: string, duration?: number, videoId?: string, offlineOnly?: boolean) =>
     invoke("youtube_get_lyrics", { title, artist, duration, videoId, offlineOnly }),
+  getLyricsSources: (
+    title: string,
+    artist?: string,
+    duration?: number,
+    videoId?: string,
+    includeLocal?: boolean
+  ) =>
+    invoke("youtube_get_lyrics_sources", {
+      title,
+      artist,
+      duration,
+      videoId,
+      includeLocal,
+    }),
+  selectLyrics: (videoId: string, lyrics: string, provider: string) =>
+    invoke("youtube_select_lyrics", { videoId, lyrics, provider }),
   getYouTubePlaylist: (playlistId: string) => invoke("youtube_get_playlist", { playlistId }),
 
   // Database API - Song & Liked
@@ -78,6 +102,12 @@ export const tauriMochyApi: MochyApi = {
   spotifyGetAutoSync: () => invoke("spotify_get_auto_sync"),
   spotifySetAutoSync: (enabled: boolean, playlistIds?: string[]) =>
     invoke("spotify_set_auto_sync", { enabled, playlistIds }),
+  universalParseLink: (url: string) => invoke("universal_parse_link", { url }),
+  universalImportParsed: (parsed: any) => invoke("universal_import_parsed", { parsed }),
+  pickLocalAudioFiles: () => invoke("pick_local_audio_files"),
+  pickLocalAudioFolder: () => invoke("pick_local_audio_folder"),
+  importLocalAudioPaths: (paths: string[], playlistName?: string | null) =>
+    invoke("import_local_audio_paths", { paths, playlistName: playlistName ?? null }),
   onSpotifyProgress: (callback: (progress: any) => void) => {
     let unlisten: (() => void) | null = null;
     let disposed = false;
@@ -209,6 +239,78 @@ export const tauriMochyApi: MochyApi = {
   exportUserDataBackup: (frontendSettings?: Record<string, any> | null) =>
     invoke("export_user_data_backup", { frontendSettings: frontendSettings ?? null }),
   importUserDataBackup: () => invoke("import_user_data_backup"),
+
+  // Per-Pair Playlist Transitions, Rewrap Stats, PNG Export & Desktop Floating Lyrics
+  getPlaylistTransitions: (playlistId: string) =>
+    invoke("db_get_playlist_transitions", { playlistId }),
+  upsertPlaylistTransition: (transition) =>
+    invoke("db_upsert_playlist_transition", { transition }),
+  deletePlaylistTransition: (playlistId: string, fromTrackId: string, toTrackId: string) =>
+    invoke("db_delete_playlist_transition", { playlistId, fromTrackId, toTrackId }),
+  getRewrapStats: () => invoke("db_get_rewrap_stats"),
+  savePngBase64: (defaultFileName: string, base64Png: string) =>
+    invoke("save_png_base64", { defaultFileName, base64Png }),
+  getFloatingLyricsState: () => invoke("get_floating_lyrics_state"),
+  toggleFloatingLyrics: (forceVisible?: boolean) =>
+    invoke("toggle_floating_lyrics", { forceVisible: forceVisible ?? null }),
+  setFloatingLyricsLock: (locked: boolean) =>
+    invoke("set_floating_lyrics_lock", { locked }),
+  syncFloatingLyrics: (payload) => invoke("sync_floating_lyrics", { payload }),
+  getFloatingLyricsSnapshot: () => invoke("get_floating_lyrics_snapshot"),
+  floatingLyricsControl: (action: string) => invoke("floating_lyrics_control", { action }),
+  onFloatingLyricsWindowState: (callback) => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+
+    listen("floating-lyrics:windowState", (event) => {
+      if (event.payload) {
+        callback(event.payload as any);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  },
+  onFloatingLyricsControl: (callback) => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+
+    listen("floating-lyrics:control", (event) => {
+      if (typeof event.payload === "string") {
+        callback(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+
+    return () => {
+      disposed = true;
+      if (unlisten) {
+        unlisten();
+      }
+    };
+  },
+  analyzeTrackAudio: (params) =>
+    invoke("analyze_track_audio", {
+      songId: params.songId ?? null,
+      filePath: params.filePath ?? null,
+    }),
+  pickAndAnalyzeAudioFile: () => invoke("pick_and_analyze_audio_file"),
+  openWindowsSoundMixer: () => invoke("open_windows_sound_mixer"),
 };
 
 export function initMochyApiBridge(): void {

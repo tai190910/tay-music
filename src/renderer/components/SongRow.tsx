@@ -14,6 +14,7 @@ import {
   MoreHorizontal,
   ArrowDownToLine,
   Trash,
+  Activity,
 } from "lucide-react";
 import type { Song } from "../types.ts";
 import { usePlayer } from "../context/PlayerContext.tsx";
@@ -30,6 +31,33 @@ interface SongRowProps {
   onRemoveFromPlaylist?: (songId: string) => void;
   onFixMatch?: (song: Song) => void;
   showRemoveOption?: boolean;
+}
+
+function resolveSongDurationSec(song: Song): number {
+  if (typeof song.duration === "number" && Number.isFinite(song.duration) && song.duration > 0) {
+    return Math.floor(song.duration);
+  }
+  const text = song.durationText?.trim();
+  if (!text) return 0;
+  const parts = text.split(":").map((p) => Number(p));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function formatTrackDuration(song: Song): string {
+  const txt = song.durationText?.trim();
+  if (txt) return txt;
+  const sec = resolveSongDurationSec(song);
+  if (sec <= 0) return "--:--";
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) {
+    return `${h}:${m.toString().padStart(2, "0")}:${s.toString().padStart(2, "0")}`;
+  }
+  return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
 export const SongRow: React.FC<SongRowProps> = ({
@@ -191,6 +219,11 @@ export const SongRow: React.FC<SongRowProps> = ({
                   E
                 </span>
               )}
+              {resolveSongDurationSec(song) >= 1200 && (
+                <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded-full bg-sky-500/20 text-sky-300 border border-sky-400/30 flex-shrink-0">
+                  MIX DÀI
+                </span>
+              )}
             </div>
             <span className="text-xs text-white/55 truncate block mt-0.5">
               {song.artists.map((a) => a.name).join(", ")}
@@ -226,6 +259,25 @@ export const SongRow: React.FC<SongRowProps> = ({
           </button>
 
           <DownloadButton song={song} size="sm" />
+
+          {isDownloaded && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                window.dispatchEvent(
+                  new CustomEvent("tay-open-sound-analyzer", {
+                    detail: { song },
+                  }),
+                );
+              }}
+              title="Phân tích phổ tần (Spectrogram)"
+              aria-label="Phân tích phổ tần"
+              className="p-1.5 rounded-full hover:bg-sky-500/20 text-sky-300/80 hover:text-sky-200 transition-colors cursor-pointer"
+            >
+              <Activity className="w-3.5 h-3.5" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -271,11 +323,8 @@ export const SongRow: React.FC<SongRowProps> = ({
         </div>
 
         {/* Duration */}
-        <div className="text-xs tabular-nums text-white/45 w-11 text-right flex-shrink-0">
-          {song.durationText ||
-            (song.duration && song.duration > 0
-              ? `${Math.floor(song.duration / 60)}:${(song.duration % 60).toString().padStart(2, "0")}`
-              : "--:--")}
+        <div className="text-xs tabular-nums text-white/50 w-14 text-right flex-shrink-0">
+          {formatTrackDuration(song)}
         </div>
       </div>
 
@@ -345,6 +394,24 @@ export const SongRow: React.FC<SongRowProps> = ({
               <Plus className="w-4 h-4 flex-shrink-0" />
               <span>Thêm vào playlist...</span>
             </button>
+
+            {isDownloaded && (
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  window.dispatchEvent(
+                    new CustomEvent("tay-open-sound-analyzer", {
+                      detail: { song },
+                    }),
+                  );
+                }}
+                className="w-full px-3 py-2 text-left flex items-center gap-2.5 rounded-xl text-sky-300 hover:bg-sky-500/15 hover:text-sky-200 transition-colors cursor-pointer"
+              >
+                <Activity className="w-4 h-4 flex-shrink-0" />
+                <span>Phân tích phổ tần (Spectrogram)</span>
+              </button>
+            )}
 
             <button
               type="button"

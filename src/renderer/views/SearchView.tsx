@@ -17,12 +17,26 @@ import {
   Zap,
   Mic,
   Gamepad2,
+  Play,
+  ListVideo,
+  Video,
+  Layers,
+  ChevronRight,
 } from "lucide-react";
-import { isValidTrackId, type Song } from "../types.ts";
+import {
+  isValidTrackId,
+  type MultiSearchResponse,
+  type OnlinePlaylistItem,
+  type SearchFilterType,
+  type Song,
+} from "../types.ts";
 import { SongRow } from "../components/SongRow.tsx";
+import { TrackThumbnail } from "../components/TrackThumbnail.tsx";
+import { usePlayer } from "../context/PlayerContext.tsx";
 
 interface SearchViewProps {
   onAddToPlaylist: (song: Song) => void;
+  onOpenOnlinePlaylist: (playlist: OnlinePlaylistItem) => void;
   sidebarExpanded?: boolean;
 }
 
@@ -34,6 +48,13 @@ interface MoodCard {
   gradient: string;
   icon: React.ReactNode;
 }
+
+const FILTER_CHIPS: Array<{ id: SearchFilterType; label: string; icon: React.ReactNode }> = [
+  { id: "all", label: "Tất cả", icon: <Layers className="w-3.5 h-3.5" /> },
+  { id: "songs", label: "Bài hát", icon: <Music className="w-3.5 h-3.5" /> },
+  { id: "videos", label: "Video / Mix dài", icon: <Video className="w-3.5 h-3.5" /> },
+  { id: "playlists", label: "Playlist", icon: <ListVideo className="w-3.5 h-3.5" /> },
+];
 
 const MOOD_MOMENTS: MoodCard[] = [
   {
@@ -134,32 +155,120 @@ const MOOD_MOMENTS: MoodCard[] = [
   },
 ];
 
+// Session snapshot & cache so returning from OnlinePlaylistView keeps SearchView intact
+const searchCache = new Map<string, MultiSearchResponse>();
+let lastSearchSnapshot: {
+  query: string;
+  filter: SearchFilterType;
+  response: MultiSearchResponse | null;
+} = {
+  query: "",
+  filter: "all",
+  response: null,
+};
+
+function sanitizeTracks(list: Song[] | undefined): Song[] {
+  return (list || []).filter((s) => {
+    const id = (s as any)?.videoId || s?.id;
+    return isValidTrackId(id);
+  });
+}
+
+const PlaylistCard: React.FC<{
+  playlist: OnlinePlaylistItem;
+  compact?: boolean;
+  onClick: () => void;
+}> = ({ playlist, compact = false, onClick }) => (
+  <button
+    type="button"
+    onClick={onClick}
+    className={`group text-left rounded-2xl border border-white/[0.08] bg-white/[0.04] hover:bg-white/[0.09] hover:border-white/[0.18] p-3 transition-all cursor-pointer flex flex-col ${
+      compact ? "w-[178px] flex-shrink-0" : "w-full"
+    }`}
+  >
+    <div className="relative aspect-square w-full overflow-hidden rounded-xl bg-white/[0.06] border border-white/[0.08] mb-2.5">
+      <TrackThumbnail
+        src={playlist.thumbnail}
+        alt={playlist.title}
+        iconSize="md"
+        className="w-full h-full object-cover"
+      />
+      <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-end p-2.5">
+        <span className="w-9 h-9 rounded-full bg-white text-black flex items-center justify-center shadow-lg transform translate-y-1 group-hover:translate-y-0 transition-transform">
+          <ChevronRight className="w-4 h-4 ml-0.5" />
+        </span>
+      </div>
+      <span className="absolute top-2 left-2 rounded-full bg-black/55 backdrop-blur-md border border-white/15 px-2 py-0.5 text-[9.5px] font-semibold uppercase tracking-wider text-white/90">
+        Playlist
+      </span>
+    </div>
+    <p className="text-[13px] font-semibold text-white truncate">{playlist.title}</p>
+    <p className="text-[11.5px] text-white/55 truncate mt-0.5">
+      {[playlist.author, playlist.songCountText].filter(Boolean).join(" • ") || "YouTube Music Playlist"}
+    </p>
+  </button>
+);
+
 export const SearchView: React.FC<SearchViewProps> = ({
   onAddToPlaylist,
+  onOpenOnlinePlaylist,
   sidebarExpanded = false,
 }) => {
-  const [query, setQuery] = useState("");
-  const [results, setResults] = useState<Song[]>([]);
+  const { playSong } = usePlayer();
+  const [query, setQuery] = useState(lastSearchSnapshot.query);
+  const [activeFilter, setActiveFilter] = useState<SearchFilterType>(lastSearchSnapshot.filter);
+  const [response, setResponse] = useState<MultiSearchResponse | null>(lastSearchSnapshot.response);
   const [loading, setLoading] = useState(false);
-  const [hasSearched, setHasSearched] = useState(false);
+  const [hasSearched, setHasSearched] = useState(Boolean(lastSearchSnapshot.response));
   const searchTimeoutRef = useRef<any>(null);
+  const reqSeqRef = useRef(0);
 
-  const performSearch = async (searchTerm: string) => {
-    if (!searchTerm.trim() || !window.mochyApi) return;
+  const performSearch = async (searchTerm: string, filter: SearchFilterType) => {
+    const trimmed = searchTerm.trim();
+    if (!trimmed || !window.mochyApi) return;
+
+    const cacheKey = `${filter}::${trimmed.toLowerCase()}`;
+    const cached = searchCache.get(cacheKey);
+    if (cached) {
+      setResponse(cached);
+      setHasSearched(true);
+      lastSearchSnapshot = { query: searchTerm, filter, response: cached };
+      return;
+    }
+
+    const reqId = ++reqSeqRef.current;
     setLoading(true);
     setHasSearched(true);
     try {
-      const songs = await window.mochyApi.searchSongs(searchTerm.trim());
-      const validSongs = (songs || []).filter((s) => {
-        const id = (s as any)?.videoId || s?.id;
-        return isValidTrackId(id);
-      });
-      setResults(validSongs);
+      const raw = await window.mochyApi.search(trimmed, filter);
+      if (reqSeqRef.current !== reqId) return;
+
+      const normalized: MultiSearchResponse = {
+        filter: raw?.filter || filter,
+        topResults: Array.isArray(raw?.topResults) ? raw.topResults : [],
+        songs: sanitizeTracks(raw?.songs),
+        videos: sanitizeTracks(raw?.videos),
+        playlists: Array.isArray(raw?.playlists) ? raw.playlists : [],
+        continuation: raw?.continuation ?? null,
+      };
+      searchCache.set(cacheKey, normalized);
+      setResponse(normalized);
+      lastSearchSnapshot = { query: searchTerm, filter, response: normalized };
     } catch (err) {
+      if (reqSeqRef.current !== reqId) return;
       console.error("Search failed:", err);
-      setResults([]);
+      const empty: MultiSearchResponse = {
+        filter,
+        topResults: [],
+        songs: [],
+        videos: [],
+        playlists: [],
+      };
+      setResponse(empty);
     } finally {
-      setLoading(false);
+      if (reqSeqRef.current === reqId) {
+        setLoading(false);
+      }
     }
   };
 
@@ -173,11 +282,13 @@ export const SearchView: React.FC<SearchViewProps> = ({
 
     if (val.trim().length >= 2) {
       searchTimeoutRef.current = setTimeout(() => {
-        performSearch(val);
+        performSearch(val, activeFilter);
       }, 500);
     } else if (val.trim().length === 0) {
-      setResults([]);
+      reqSeqRef.current += 1;
+      setResponse(null);
       setHasSearched(false);
+      lastSearchSnapshot = { query: "", filter: activeFilter, response: null };
     }
   };
 
@@ -186,22 +297,61 @@ export const SearchView: React.FC<SearchViewProps> = ({
     if (searchTimeoutRef.current) {
       clearTimeout(searchTimeoutRef.current);
     }
-    performSearch(query);
+    performSearch(query, activeFilter);
+  };
+
+  const handleFilterClick = (nextFilter: SearchFilterType) => {
+    setActiveFilter(nextFilter);
+    lastSearchSnapshot.filter = nextFilter;
+    if (query.trim().length >= 2) {
+      if (searchTimeoutRef.current) {
+        clearTimeout(searchTimeoutRef.current);
+      }
+      performSearch(query, nextFilter);
+    }
   };
 
   const handleMoodClick = (mood: MoodCard) => {
     setQuery(mood.query);
-    performSearch(mood.query);
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+    }
+    performSearch(mood.query, activeFilter);
+  };
+
+  const handleClear = () => {
+    if (searchTimeoutRef.current) {
+      clearTimeout(searchTimeoutRef.current);
+    }
+    reqSeqRef.current += 1;
+    setQuery("");
+    setResponse(null);
+    setHasSearched(false);
+    lastSearchSnapshot = { query: "", filter: activeFilter, response: null };
   };
 
   const padClass = sidebarExpanded ? "pl-[288px] pr-8" : "pl-[96px] pr-8";
 
+  const topResults = response?.topResults ?? [];
+  const songs = response?.songs ?? [];
+  const videos = response?.videos ?? [];
+  const playlists = response?.playlists ?? [];
+
+  const totalCount =
+    (activeFilter === "all"
+      ? topResults.length + songs.length + videos.length + playlists.length
+      : activeFilter === "songs"
+        ? songs.length
+        : activeFilter === "videos"
+          ? videos.length
+          : playlists.length);
+
   return (
     <div
-      className={`flex-1 overflow-y-auto pt-20 pb-10 space-y-7 select-none font-sans bg-[#0a0a0c] text-[#f5f5f7] transition-[padding] duration-[350ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${padClass}`}
+      className={`flex-1 overflow-y-auto pt-20 pb-10 space-y-6 select-none font-sans bg-[#0a0a0c] text-[#f5f5f7] transition-[padding] duration-[350ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${padClass}`}
     >
-      {/* Page Title & Pill Search Input */}
-      <div className="space-y-4">
+      {/* Page Title, Pill Search Input & Frosted Filter Chips */}
+      <div className="space-y-3.5">
         <h1 className="text-3xl font-bold text-white tracking-tight">Search</h1>
 
         <form onSubmit={handleSubmit} className="relative max-w-xl">
@@ -211,18 +361,14 @@ export const SearchView: React.FC<SearchViewProps> = ({
               type="text"
               value={query}
               onChange={handleInputChange}
-              placeholder="Tìm bài hát, nghệ sĩ, bản remix hoặc từ khóa..."
+              placeholder="Tìm bài hát, video mix dài, nghệ sĩ hoặc playlist cộng đồng..."
               autoFocus
               className="w-full h-11 bg-transparent text-sm text-white placeholder-white/40 focus:outline-none pr-8"
             />
             {query && (
               <button
                 type="button"
-                onClick={() => {
-                  setQuery("");
-                  setResults([]);
-                  setHasSearched(false);
-                }}
+                onClick={handleClear}
                 aria-label="Xóa từ khóa"
                 className="p-1.5 rounded-full text-white/50 hover:text-white hover:bg-white/[0.10] transition-colors cursor-pointer"
               >
@@ -231,6 +377,28 @@ export const SearchView: React.FC<SearchViewProps> = ({
             )}
           </div>
         </form>
+
+        {/* Frosted Filter Chips Row */}
+        <div className="flex flex-wrap items-center gap-2">
+          {FILTER_CHIPS.map((chip) => {
+            const active = activeFilter === chip.id;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => handleFilterClick(chip.id)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full text-xs font-semibold backdrop-blur-xl border transition-all cursor-pointer ${
+                  active
+                    ? "bg-white text-black border-white shadow-sm"
+                    : "bg-white/[0.06] text-white/75 border-white/[0.10] hover:bg-white/[0.12] hover:text-white"
+                }`}
+              >
+                {chip.icon}
+                <span>{chip.label}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Moods & Moments Grid (Idle) */}
@@ -269,37 +437,228 @@ export const SearchView: React.FC<SearchViewProps> = ({
       {loading && (
         <div className="flex items-center justify-center py-20 gap-3 text-sm text-white/65">
           <Loader2 className="w-5 h-5 animate-spin text-white" />
-          <span>Đang tìm kiếm trên YouTube &amp; SoundCloud...</span>
+          <span>Đang tìm kiếm trên YouTube Music...</span>
         </div>
       )}
 
       {/* Empty Search Result */}
-      {!loading && hasSearched && results.length === 0 && (
+      {!loading && hasSearched && totalCount === 0 && (
         <div className="text-center py-20 text-white/45">
           <Music className="w-10 h-10 mx-auto mb-3 opacity-35" />
           <p className="text-sm font-semibold text-white/75">Không tìm thấy kết quả phù hợp</p>
-          <p className="text-xs text-white/45 mt-1">Thử tìm bằng từ khóa hoặc tên nghệ sĩ khác</p>
+          <p className="text-xs text-white/45 mt-1">Thử đổi tab bộ lọc hoặc tìm từ khóa khác</p>
         </div>
       )}
 
-      {/* Search Results Table */}
-      {!loading && results.length > 0 && (
+      {/* ALL TAB (Grouped Results) */}
+      {!loading && activeFilter === "all" && totalCount > 0 && (
+        <div className="space-y-8">
+          {/* Top Results */}
+          {topResults.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="text-base font-bold text-white">Kết quả hàng đầu</h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                {topResults.map((item, idx) => {
+                  const isPl = item?.kind === "playlist";
+                  if (isPl) {
+                    const pl = item as OnlinePlaylistItem;
+                    return (
+                      <button
+                        key={`top-pl-${pl.id}-${idx}`}
+                        type="button"
+                        onClick={() => onOpenOnlinePlaylist(pl)}
+                        className="group flex items-center gap-4 p-4 rounded-2xl border border-white/[0.10] bg-white/[0.05] hover:bg-white/[0.10] transition-all text-left cursor-pointer"
+                      >
+                        <TrackThumbnail
+                          src={pl.thumbnail}
+                          alt={pl.title}
+                          iconSize="md"
+                          className="w-16 h-16 rounded-xl bg-white/[0.08] flex-shrink-0 border border-white/[0.10]"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <span className="inline-block text-[10px] font-semibold uppercase tracking-wider text-sky-300 mb-0.5">
+                            Playlist Online
+                          </span>
+                          <p className="text-sm font-bold text-white truncate">{pl.title}</p>
+                          <p className="text-xs text-white/55 truncate mt-0.5">
+                            {[pl.author, pl.songCountText].filter(Boolean).join(" • ") || "Mở danh sách phát"}
+                          </p>
+                        </div>
+                        <ChevronRight className="w-5 h-5 text-white/40 group-hover:text-white transition-colors" />
+                      </button>
+                    );
+                  }
+
+                  const song = item as Song;
+                  if (!isValidTrackId(song?.videoId || song?.id)) return null;
+                  return (
+                    <button
+                      key={`top-song-${song.id}-${idx}`}
+                      type="button"
+                      onClick={() => playSong(song, songs.length > 0 ? [song, ...songs] : [song])}
+                      className="group flex items-center gap-4 p-4 rounded-2xl border border-white/[0.10] bg-white/[0.05] hover:bg-white/[0.10] transition-all text-left cursor-pointer"
+                    >
+                      <div className="relative w-16 h-16 flex-shrink-0">
+                        <TrackThumbnail
+                          src={song.thumbnail}
+                          videoId={song.videoId || song.id}
+                          alt={song.title}
+                          iconSize="md"
+                          className="w-16 h-16 rounded-xl bg-white/[0.08] border border-white/[0.10]"
+                        />
+                        <div className="absolute inset-0 flex items-center justify-center rounded-xl bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity">
+                          <Play className="w-6 h-6 text-white fill-white" />
+                        </div>
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <span className="inline-block text-[10px] font-semibold uppercase tracking-wider text-emerald-300 mb-0.5">
+                          {(song as any).isVideoSong || song.source === "yt_video" ? "Video hàng đầu" : "Bài hát hàng đầu"}
+                        </span>
+                        <p className="text-sm font-bold text-white truncate">{song.title}</p>
+                        <p className="text-xs text-white/55 truncate mt-0.5">
+                          {[song.artists?.map((a) => a.name).join(", "), song.durationText]
+                            .filter(Boolean)
+                            .join(" • ")}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Community Playlists Row */}
+          {playlists.length > 0 && (
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-white">Playlist cộng đồng</h2>
+                <button
+                  type="button"
+                  onClick={() => handleFilterClick("playlists")}
+                  className="text-xs font-medium text-white/55 hover:text-white transition-colors cursor-pointer"
+                >
+                  Xem tất cả →
+                </button>
+              </div>
+              <div className="flex gap-3.5 overflow-x-auto pb-2">
+                {playlists.map((pl) => (
+                  <PlaylistCard
+                    key={pl.id}
+                    playlist={pl}
+                    compact
+                    onClick={() => onOpenOnlinePlaylist(pl)}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Songs Section */}
+          {songs.length > 0 && (
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between pb-1">
+                <h2 className="text-base font-bold text-white">Bài hát</h2>
+                <span className="text-xs text-white/45">{songs.length} bài hát</span>
+              </div>
+              <div className="space-y-1">
+                {songs.map((song, idx) => (
+                  <SongRow
+                    key={`all-song-${song.id}-${idx}`}
+                    song={song}
+                    index={idx}
+                    playlistContext={songs}
+                    onAddToPlaylist={onAddToPlaylist}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Videos & Long Mixes Section */}
+          {videos.length > 0 && (
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between pb-1">
+                <h2 className="text-base font-bold text-white">Video &amp; Mix dài</h2>
+                <span className="text-xs text-white/45">{videos.length} video</span>
+              </div>
+              <div className="space-y-1">
+                {videos.map((song, idx) => (
+                  <SongRow
+                    key={`all-vid-${song.id}-${idx}`}
+                    song={song}
+                    index={idx}
+                    playlistContext={videos}
+                    onAddToPlaylist={onAddToPlaylist}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
+
+      {/* SONGS TAB */}
+      {!loading && activeFilter === "songs" && songs.length > 0 && (
         <section className="space-y-3">
           <div className="flex items-center justify-between pb-1">
             <h2 className="text-base font-bold text-white">
-              Kết quả cho &ldquo;{query}&rdquo;
+              Bài hát cho &ldquo;{query}&rdquo;
             </h2>
-            <span className="text-xs text-white/45">{results.length} bài hát</span>
+            <span className="text-xs text-white/45">{songs.length} bài hát</span>
           </div>
-
           <div className="space-y-1">
-            {results.map((song, idx) => (
+            {songs.map((song, idx) => (
               <SongRow
-                key={song.id}
+                key={`songs-${song.id}-${idx}`}
                 song={song}
                 index={idx}
-                playlistContext={results}
+                playlistContext={songs}
                 onAddToPlaylist={onAddToPlaylist}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* VIDEOS / MIX DÀI TAB */}
+      {!loading && activeFilter === "videos" && videos.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between pb-1">
+            <h2 className="text-base font-bold text-white">
+              Video &amp; Bản Mix dài cho &ldquo;{query}&rdquo;
+            </h2>
+            <span className="text-xs text-white/45">{videos.length} video</span>
+          </div>
+          <div className="space-y-1">
+            {videos.map((song, idx) => (
+              <SongRow
+                key={`videos-${song.id}-${idx}`}
+                song={song}
+                index={idx}
+                playlistContext={videos}
+                onAddToPlaylist={onAddToPlaylist}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* PLAYLISTS TAB */}
+      {!loading && activeFilter === "playlists" && playlists.length > 0 && (
+        <section className="space-y-3">
+          <div className="flex items-center justify-between pb-1">
+            <h2 className="text-base font-bold text-white">
+              Playlist cộng đồng cho &ldquo;{query}&rdquo;
+            </h2>
+            <span className="text-xs text-white/45">{playlists.length} playlist</span>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
+            {playlists.map((pl) => (
+              <PlaylistCard
+                key={pl.id}
+                playlist={pl}
+                onClick={() => onOpenOnlinePlaylist(pl)}
               />
             ))}
           </div>

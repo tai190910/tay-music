@@ -1,10 +1,11 @@
 // src/renderer/views/PlaylistDetailView.tsx
 
 import React, { useEffect, useState } from "react";
-import { ArrowLeft, Play, Trash2, ListMusic, Shuffle, ArrowDownToLine, CheckCircle2, Loader2 } from "lucide-react";
-import type { Playlist, Song } from "../types.ts";
+import { ArrowLeft, Play, Trash2, Shuffle, ArrowDownToLine, CheckCircle2, Loader2, AudioLines } from "lucide-react";
+import type { Playlist, PlaylistTransition, Song } from "../types.ts";
 import { SongRow } from "../components/SongRow.tsx";
 import { FixMatchModal } from "../components/FixMatchModal.tsx";
+import { TransitionEditorModal } from "../components/TransitionEditorModal.tsx";
 import { TrackThumbnail } from "../components/TrackThumbnail.tsx";
 import { usePlayer } from "../context/PlayerContext.tsx";
 
@@ -33,11 +34,14 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
     downloadTrack,
     isOnline,
     showInfoToast,
+    settings,
   } = usePlayer();
   const [playlist, setPlaylist] = useState<Playlist | null>(null);
   const [songs, setSongs] = useState<Song[]>([]);
   const [loading, setLoading] = useState(true);
   const [fixMatchSong, setFixMatchSong] = useState<Song | null>(null);
+  const [transitionsMap, setTransitionsMap] = useState<Record<string, PlaylistTransition>>({});
+  const [transitionPair, setTransitionPair] = useState<{ from: Song; to: Song } | null>(null);
 
   useEffect(() => {
     if (!lastSwitchedVersion) return;
@@ -48,14 +52,29 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
     );
   }, [lastSwitchedVersion]);
 
+  const loadTransitions = async () => {
+    if (!window.mochyApi?.getPlaylistTransitions) return;
+    try {
+      const list = await window.mochyApi.getPlaylistTransitions(playlistId);
+      const nextMap: Record<string, PlaylistTransition> = {};
+      for (const item of list || []) {
+        nextMap[`${item.fromTrackId}::${item.toTrackId}`] = item;
+      }
+      setTransitionsMap(nextMap);
+    } catch {}
+  };
+
   const loadPlaylistData = async () => {
     if (!window.mochyApi) return;
     setLoading(true);
     try {
-      const pl = await window.mochyApi.getPlaylist(playlistId);
-      const songList = await window.mochyApi.getPlaylistSongs(playlistId);
+      const [pl, songList] = await Promise.all([
+        window.mochyApi.getPlaylist(playlistId),
+        window.mochyApi.getPlaylistSongs(playlistId),
+      ]);
       setPlaylist(pl);
       setSongs(songList || []);
+      await loadTransitions();
     } catch (err) {
       console.error("Failed to load playlist:", err);
     } finally {
@@ -324,19 +343,55 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
             </div>
           ) : (
             <div className="space-y-0.5 pt-1">
-              {songs.map((song, idx) => (
-                <SongRow
-                  key={`${song.id}-${idx}`}
-                  song={song}
-                  index={idx}
-                  playlistId={playlistId}
-                  playlistContext={songs}
-                  onAddToPlaylist={onAddToPlaylist}
-                  onRemoveFromPlaylist={handleRemoveSong}
-                  onFixMatch={(s) => setFixMatchSong(s)}
-                  showRemoveOption={true}
-                />
-              ))}
+              {songs.map((song, idx) => {
+                const nextSongItem = songs[idx + 1];
+                const fromId = ((song as any).videoId || song.id || "").trim();
+                const toId = nextSongItem
+                  ? ((nextSongItem as any).videoId || nextSongItem.id || "").trim()
+                  : "";
+                const savedTr = nextSongItem ? transitionsMap[`${fromId}::${toId}`] : undefined;
+
+                return (
+                  <React.Fragment key={`${song.id}-${idx}`}>
+                    <SongRow
+                      song={song}
+                      index={idx}
+                      playlistId={playlistId}
+                      playlistContext={songs}
+                      onAddToPlaylist={onAddToPlaylist}
+                      onRemoveFromPlaylist={handleRemoveSong}
+                      onFixMatch={(s) => setFixMatchSong(s)}
+                      showRemoveOption={true}
+                    />
+                    {nextSongItem && (
+                      <div className="group/tr relative h-5 flex items-center justify-end pr-3">
+                        <div className="absolute inset-x-4 top-1/2 -translate-y-1/2 h-px bg-white/[0.04] group-hover/tr:bg-white/[0.12] transition-colors pointer-events-none" />
+                        <button
+                          type="button"
+                          onClick={() => setTransitionPair({ from: song, to: nextSongItem })}
+                          title="Chỉnh chuyển bài (Custom Transition) giữa 2 bài này"
+                          className={`relative z-10 px-2.5 py-0.5 rounded-full border text-[10.5px] font-medium flex items-center gap-1 transition-all cursor-pointer ${
+                            savedTr
+                              ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-200 opacity-100"
+                              : "bg-[#14151c] border-white/[0.10] text-white/55 hover:text-white opacity-0 group-hover/tr:opacity-100 focus:opacity-100"
+                          }`}
+                        >
+                          <AudioLines className="w-3 h-3" />
+                          <span>
+                            {savedTr
+                              ? `Chuyển ${savedTr.overlapSec}s • ${savedTr.curve}${
+                                  savedTr.entryOffsetSec > 0
+                                    ? ` • +${savedTr.entryOffsetSec}s`
+                                    : ""
+                                }`
+                              : "Chỉnh chuyển bài"}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </React.Fragment>
+                );
+              })}
             </div>
           )}
         </div>
@@ -349,6 +404,41 @@ export const PlaylistDetailView: React.FC<PlaylistDetailViewProps> = ({
           playlistId={playlistId}
           onClose={() => setFixMatchSong(null)}
           onReplaced={handleSongReplaced}
+        />
+      )}
+
+      {/* Custom Transition Editor Modal */}
+      {transitionPair && (
+        <TransitionEditorModal
+          playlistId={playlistId}
+          fromSong={transitionPair.from}
+          toSong={transitionPair.to}
+          playlistSongs={songs}
+          existingTransition={
+            transitionsMap[
+              `${((transitionPair.from as any).videoId || transitionPair.from.id || "").trim()}::${(
+                (transitionPair.to as any).videoId ||
+                transitionPair.to.id ||
+                ""
+              ).trim()}`
+            ] ?? null
+          }
+          globalDuration={settings.crossfadeEnabled ? settings.crossfadeDuration : 0}
+          globalCurve={settings.crossfadeCurve}
+          onSaved={(saved) => {
+            setTransitionsMap((prev) => ({
+              ...prev,
+              [`${saved.fromTrackId}::${saved.toTrackId}`]: saved,
+            }));
+          }}
+          onDeleted={(fromId, toId) => {
+            setTransitionsMap((prev) => {
+              const copy = { ...prev };
+              delete copy[`${fromId}::${toId}`];
+              return copy;
+            });
+          }}
+          onClose={() => setTransitionPair(null)}
         />
       )}
     </div>

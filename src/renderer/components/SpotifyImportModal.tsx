@@ -1,6 +1,6 @@
 // src/renderer/components/SpotifyImportModal.tsx
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import {
   X,
   Link2,
@@ -17,6 +17,9 @@ import {
   Sparkles,
   ArrowRight,
   Search,
+  FolderOpen,
+  FileAudio,
+  HardDrive,
 } from "lucide-react";
 import type {
   ImportProgress,
@@ -35,7 +38,8 @@ interface SpotifyImportModalProps {
   onImportComplete?: () => void;
 }
 
-type TabType = "link" | "account";
+type TabType = "link" | "account" | "local";
+type DetectedPlatform = "youtube" | "spotify" | "apple_music" | "soundcloud" | null;
 
 interface UnmatchedEntry {
   key: string;
@@ -46,6 +50,50 @@ interface UnmatchedEntry {
   resolvedSong?: Song;
 }
 
+function detectPlatformClient(url: string): DetectedPlatform {
+  const lower = url.trim().toLowerCase();
+  if (!lower) return null;
+  if (lower.startsWith("spotify:") || lower.includes("open.spotify.com/")) return "spotify";
+  if (
+    lower.includes("youtube.com/") ||
+    lower.includes("music.youtube.com/") ||
+    lower.includes("youtu.be/")
+  ) {
+    return "youtube";
+  }
+  if (lower.includes("music.apple.com/")) return "apple_music";
+  if (lower.includes("soundcloud.com/") || lower.includes("on.soundcloud.com/")) {
+    return "soundcloud";
+  }
+  return null;
+}
+
+const PLATFORM_META: Record<
+  Exclude<DetectedPlatform, null>,
+  { label: string; badgeCls: string; accentCls: string }
+> = {
+  youtube: {
+    label: "YouTube / YT Music",
+    badgeCls: "bg-rose-500/20 text-rose-300 border-rose-500/40",
+    accentCls: "text-rose-400",
+  },
+  spotify: {
+    label: "Spotify",
+    badgeCls: "bg-[#1DB954]/20 text-[#4ade80] border-[#1DB954]/40",
+    accentCls: "text-[#4ade80]",
+  },
+  apple_music: {
+    label: "Apple Music",
+    badgeCls: "bg-pink-500/20 text-pink-300 border-pink-500/40",
+    accentCls: "text-pink-400",
+  },
+  soundcloud: {
+    label: "SoundCloud",
+    badgeCls: "bg-orange-500/20 text-orange-300 border-orange-500/40",
+    accentCls: "text-orange-400",
+  },
+};
+
 export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
   isOpen,
   onClose,
@@ -53,13 +101,13 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<TabType>("link");
 
-  // Tab 1: Link State
+  // Tab 1: Universal Link State
   const [inputUrl, setInputUrl] = useState("");
   const [isParsingLink, setIsParsingLink] = useState(false);
   const [parsedPreview, setParsedPreview] = useState<ParsedImport | null>(null);
   const [linkError, setLinkError] = useState<string | null>(null);
 
-  // Tab 2: Account State
+  // Tab 2: Spotify Account State
   const [account, setAccount] = useState<SpotifyAccountInfo | null>(null);
   const [isLoadingAccount, setIsLoadingAccount] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -68,18 +116,23 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
   const [selectedPlaylistIds, setSelectedPlaylistIds] = useState<string[]>([]);
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
 
-  // Progress State
+  // Tab 3: Local Files & Folders State
+  const [localPaths, setLocalPaths] = useState<string[]>([]);
+  const [localPlaylistName, setLocalPlaylistName] = useState("");
+  const [localError, setLocalError] = useState<string | null>(null);
+
+  // Shared Import Progress State
   const [isImporting, setIsImporting] = useState(false);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [importResult, setImportResult] = useState<{ matched: number; total: number } | null>(null);
   const [unmatchedEntries, setUnmatchedEntries] = useState<UnmatchedEntry[]>([]);
   const [manualMatchTarget, setManualMatchTarget] = useState<UnmatchedEntry | null>(null);
 
-  // Load account and auto-sync settings on mount
+  const detectedPlatform = useMemo(() => detectPlatformClient(inputUrl), [inputUrl]);
+
   useEffect(() => {
     if (!isOpen || !window.mochyApi) return;
 
-    // Listen to IPC progress events
     const unsub = window.mochyApi.onSpotifyProgress((p) => {
       setProgress(p);
       if (p.phase === "error") {
@@ -105,7 +158,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
         fetchPlaylists();
       }
     } catch (err) {
-      console.error("[SpotifyModal] Failed to load account:", err);
+      console.error("[UniversalImporter] Failed to load Spotify account:", err);
     } finally {
       setIsLoadingAccount(false);
     }
@@ -120,7 +173,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
         setSelectedPlaylistIds(playlistIds);
       }
     } catch (err) {
-      console.error("[SpotifyModal] Failed to load auto-sync:", err);
+      console.error("[UniversalImporter] Failed to load auto-sync:", err);
     }
   };
 
@@ -130,12 +183,11 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
     try {
       const list = await window.mochyApi.spotifyGetUserPlaylists();
       setRemotePlaylists(list || []);
-      // Default to select all
       if (selectedPlaylistIds.length === 0) {
         setSelectedPlaylistIds((list || []).map((p) => p.id));
       }
     } catch (err: any) {
-      console.error("[SpotifyModal] Failed to fetch remote playlists:", err);
+      console.error("[UniversalImporter] Failed to fetch remote playlists:", err);
     } finally {
       setIsLoadingPlaylists(false);
     }
@@ -151,7 +203,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
         fetchPlaylists();
       }
     } catch (err) {
-      console.error("[SpotifyModal] Login error:", err);
+      console.error("[UniversalImporter] Login error:", err);
     } finally {
       setIsLoggingIn(false);
     }
@@ -172,10 +224,13 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
     setParsedPreview(null);
 
     try {
-      const parsed = await window.mochyApi.spotifyParseLink(inputUrl.trim());
+      const parsed = window.mochyApi.universalParseLink
+        ? await window.mochyApi.universalParseLink(inputUrl.trim())
+        : await window.mochyApi.spotifyParseLink(inputUrl.trim());
       setParsedPreview(parsed);
     } catch (err: any) {
-      setLinkError(err.message || "Không thể phân tích đường dẫn này. Vui lòng kiểm tra lại link.");
+      const msg = typeof err === "string" ? err : err?.message;
+      setLinkError(msg || "Không thể phân tích đường dẫn này. Vui lòng kiểm tra lại link công khai.");
     } finally {
       setIsParsingLink(false);
     }
@@ -196,7 +251,9 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
     });
 
     try {
-      const res = await window.mochyApi.spotifyImportParsed(parsedPreview);
+      const res = window.mochyApi.universalImportParsed
+        ? await window.mochyApi.universalImportParsed(parsedPreview)
+        : await window.mochyApi.spotifyImportParsed(parsedPreview);
       const entries: UnmatchedEntry[] = (res.unmatchedTracks || []).map((track, idx) => ({
         key: `${res.playlistId || "lib"}-${idx}-${track.title}`,
         track,
@@ -208,7 +265,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
       setImportResult({ matched: res.matched, total: res.total });
       onImportComplete?.();
     } catch (err: any) {
-      console.error("[SpotifyModal] Import parsed error:", err);
+      console.error("[UniversalImporter] Import parsed error:", err);
     } finally {
       setIsImporting(false);
     }
@@ -248,7 +305,68 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
       setImportResult({ matched: totalMatched, total: totalTracks });
       onImportComplete?.();
     } catch (err: any) {
-      console.error("[SpotifyModal] Sync error:", err);
+      console.error("[UniversalImporter] Sync error:", err);
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const handlePickLocalFiles = async () => {
+    if (!window.mochyApi?.pickLocalAudioFiles) return;
+    setLocalError(null);
+    try {
+      const picked = await window.mochyApi.pickLocalAudioFiles();
+      if (picked && picked.length > 0) {
+        setLocalPaths((prev) => Array.from(new Set([...prev, ...picked])));
+      }
+    } catch (err: any) {
+      setLocalError(typeof err === "string" ? err : err?.message || "Không thể chọn file nhạc.");
+    }
+  };
+
+  const handlePickLocalFolder = async () => {
+    if (!window.mochyApi?.pickLocalAudioFolder) return;
+    setLocalError(null);
+    try {
+      const folder = await window.mochyApi.pickLocalAudioFolder();
+      if (folder) {
+        setLocalPaths((prev) => Array.from(new Set([...prev, folder])));
+        if (!localPlaylistName.trim()) {
+          const folderBase = folder.split(/[\\/]/).filter(Boolean).pop();
+          if (folderBase) setLocalPlaylistName(folderBase);
+        }
+      }
+    } catch (err: any) {
+      setLocalError(typeof err === "string" ? err : err?.message || "Không thể chọn thư mục.");
+    }
+  };
+
+  const handleImportLocalPaths = async () => {
+    if (localPaths.length === 0 || !window.mochyApi?.importLocalAudioPaths) return;
+    setLocalError(null);
+    setIsImporting(true);
+    setImportResult(null);
+    setUnmatchedEntries([]);
+    setProgress({
+      phase: "matching",
+      total: localPaths.length,
+      current: 0,
+      matched: 0,
+      currentTrack: "Đang quét metadata từ file nhạc trên máy...",
+      playlistName: localPlaylistName.trim() || "Nhạc trên máy",
+    });
+
+    try {
+      const res = await window.mochyApi.importLocalAudioPaths(
+        localPaths,
+        localPlaylistName.trim() || null
+      );
+      setImportResult({ matched: res.matched, total: res.total });
+      setLocalPaths([]);
+      onImportComplete?.();
+    } catch (err: any) {
+      const msg = typeof err === "string" ? err : err?.message || "Nhập nhạc cục bộ thất bại.";
+      setLocalError(msg);
     } finally {
       setIsImporting(false);
     }
@@ -302,6 +420,11 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
   const resolvedCount = unmatchedEntries.filter((e) => Boolean(e.resolvedSong)).length;
   const remainingUnmatchedCount = unmatchedEntries.length - resolvedCount;
   const effectiveMatched = (importResult?.matched || 0) + resolvedCount;
+  const previewPlatform = (parsedPreview?.platform || detectedPlatform || "spotify") as Exclude<
+    DetectedPlatform,
+    null
+  >;
+  const previewMeta = PLATFORM_META[previewPlatform] || PLATFORM_META.spotify;
 
   if (!isOpen) return null;
 
@@ -313,27 +436,25 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="Spotify Uplink"
+        aria-label="Trung tâm Nhập nhạc đa nền tảng"
         onClick={(e) => e.stopPropagation()}
         className="relative w-full max-w-2xl bg-[#16161a]/95 backdrop-blur-2xl border border-white/[0.12] rounded-[24px] shadow-[0_28px_80px_rgba(0,0,0,0.85)] flex flex-col max-h-[85vh] overflow-hidden text-[#f5f5f7]"
       >
         {/* Header */}
         <div className="px-6 py-4 border-b border-white/[0.08] flex items-center justify-between bg-[#121216]/70">
           <div className="flex items-center gap-3">
-            <div className="w-9 h-9 rounded-full bg-[#1DB954]/15 border border-[#1DB954]/30 flex items-center justify-center">
-              <svg className="w-4 h-4 text-[#1DB954] fill-current" viewBox="0 0 24 24">
-                <path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z" />
-              </svg>
+            <div className="w-9 h-9 rounded-full bg-emerald-500/15 border border-emerald-400/30 flex items-center justify-center text-emerald-300">
+              <Sparkles className="w-4 h-4" />
             </div>
             <div>
               <h2 className="text-[15.5px] font-bold text-[#f5f5f7] tracking-tight flex items-center gap-2">
-                Spotify Uplink
-                <span className="text-[10px] uppercase font-semibold px-2 py-0.5 rounded-full bg-[#1DB954]/15 text-[#4ade80] border border-[#1DB954]/30">
-                  Auto-Sync
+                Nhập nhạc đa nền tảng
+                <span className="text-[10px] uppercase font-semibold px-2 py-0.5 rounded-full bg-white/[0.08] text-emerald-300 border border-emerald-400/25">
+                  Universal Hub
                 </span>
               </h2>
               <p className="text-[12px] text-[#8e8e93]">
-                Đồng bộ danh sách phát &amp; đối soát đa nguồn YT Music / YouTube / SoundCloud
+                YouTube / YT Music • Spotify • Apple Music • SoundCloud • Máy tính / USB
               </p>
             </div>
           </div>
@@ -342,7 +463,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
             type="button"
             onClick={onClose}
             disabled={isImporting}
-            aria-label="Đóng Spotify Uplink"
+            aria-label="Đóng trung tâm nhập nhạc"
             className="w-8 h-8 rounded-full text-[#8e8e93] hover:text-white bg-white/[0.06] hover:bg-white/[0.14] flex items-center justify-center transition-colors disabled:opacity-40 cursor-pointer"
           >
             <X className="w-4 h-4" />
@@ -350,7 +471,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
         </div>
 
         {/* Tab Navigation */}
-        <div className="flex border-b border-white/[0.08] bg-[#121216]/40 px-6 py-2.5 gap-2">
+        <div className="flex flex-wrap border-b border-white/[0.08] bg-[#121216]/40 px-6 py-2.5 gap-2">
           <button
             type="button"
             onClick={() => setActiveTab("link")}
@@ -362,7 +483,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
             }`}
           >
             <Link2 className="w-3.5 h-3.5" />
-            <span>Link công khai</span>
+            <span>Dán Link (Tự nhận diện)</span>
           </button>
 
           <button
@@ -381,6 +502,20 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
               <span className="w-1.5 h-1.5 rounded-full bg-[#1DB954]" title="Đã đăng nhập" />
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab("local")}
+            disabled={isImporting}
+            className={`min-h-[36px] px-4 rounded-full flex items-center gap-2 font-medium text-[12.5px] transition-all cursor-pointer ${
+              activeTab === "local"
+                ? "bg-white/[0.14] text-white shadow-sm"
+                : "text-[#8e8e93] hover:text-white hover:bg-white/[0.06]"
+            }`}
+          >
+            <HardDrive className="w-3.5 h-3.5" />
+            <span>Máy tính / USB</span>
+          </button>
         </div>
 
         {/* Content Body */}
@@ -392,8 +527,8 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                 <div className="flex items-center gap-2.5">
                   <Loader2 className="w-4 h-4 text-[#1DB954] animate-spin" />
                   <span className="font-semibold text-[13.5px] text-white">
-                    {progress.phase === "fetching" && "Đang tải danh sách bài hát từ Spotify..."}
-                    {progress.phase === "matching" && "Đang đối soát nguồn âm thanh..."}
+                    {progress.phase === "fetching" && "Đang tải danh sách bài hát..."}
+                    {progress.phase === "matching" && "Đang nhập & đối soát bài hát..."}
                     {progress.phase === "saving" && "Đang lưu vào cơ sở dữ liệu..."}
                     {progress.phase === "done" && "Hoàn tất đồng bộ"}
                   </span>
@@ -405,7 +540,6 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                 </span>
               </div>
 
-              {/* Smooth Progress Bar */}
               <div className="w-full bg-white/[0.08] h-2 rounded-full overflow-hidden">
                 <div
                   className="bg-gradient-to-r from-[#1DB954] to-[#4ade80] h-full rounded-full transition-all duration-300"
@@ -420,7 +554,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                   {progress.currentTrack ? progress.currentTrack : "Đang chuẩn bị..."}
                 </span>
                 <span className="tabular-nums">
-                  Khớp: <strong className="text-white">{progress.matched}</strong> / {progress.total}
+                  Đã khớp: <strong className="text-white">{progress.matched}</strong> / {progress.total}
                 </span>
               </div>
 
@@ -445,9 +579,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                     <Check className="w-4 h-4" />
                   </div>
                   <div className="min-w-0">
-                    <h4 className="font-bold text-[14px] text-white">
-                      Đồng bộ hoàn tất
-                    </h4>
+                    <h4 className="font-bold text-[14px] text-white">Nhập nhạc hoàn tất</h4>
                     <p className="text-[12.5px] text-[#8e8e93] mt-0.5">
                       Đã lưu <strong className="text-[#4ade80]">{effectiveMatched}</strong> /{" "}
                       <strong className="text-white">{importResult.total}</strong> bài hát vào thư
@@ -552,13 +684,22 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
             </div>
           )}
 
-          {/* TAB 1: Link Importer */}
+          {/* TAB 1: Universal Link Importer */}
           {activeTab === "link" && !isImporting && (
             <div className="space-y-5">
               <div>
-                <label className="block text-[12.5px] font-medium text-[#9a9aa0] mb-2">
-                  Đường dẫn Playlist hoặc Album Spotify (Công khai)
-                </label>
+                <div className="flex items-center justify-between gap-2 mb-2">
+                  <label className="block text-[12.5px] font-medium text-[#9a9aa0]">
+                    Dán link Playlist, Album hoặc Bài hát công khai
+                  </label>
+                  {detectedPlatform && (
+                    <span
+                      className={`text-[10.5px] font-semibold px-2.5 py-0.5 rounded-full border ${PLATFORM_META[detectedPlatform].badgeCls}`}
+                    >
+                      Nhận diện: {PLATFORM_META[detectedPlatform].label}
+                    </span>
+                  )}
+                </div>
                 <div className="flex gap-2">
                   <div className="relative flex-1">
                     <input
@@ -569,7 +710,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                         setLinkError(null);
                       }}
                       onKeyDown={(e) => e.key === "Enter" && handleParseLink()}
-                      placeholder="https://open.spotify.com/playlist/... hoặc spotify:playlist:..."
+                      placeholder="https://music.youtube.com/playlist?list=... | open.spotify.com/... | music.apple.com/... | soundcloud.com/..."
                       className="w-full h-10 bg-white/[0.06] border border-white/[0.1] rounded-xl px-4 text-[13px] text-white placeholder-[#6e6e73] focus:outline-none focus:border-[#1DB954] focus:bg-white/[0.08] transition-colors"
                     />
                   </div>
@@ -577,19 +718,35 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                     type="button"
                     onClick={handleParseLink}
                     disabled={isParsingLink || !inputUrl.trim()}
-                    className="px-5 h-10 rounded-xl bg-[#1DB954] hover:bg-[#1ed760] text-black font-semibold text-[13px] flex items-center gap-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                    className="px-5 h-10 rounded-xl bg-[#1DB954] hover:bg-[#1ed760] text-black font-semibold text-[13px] flex items-center gap-2 transition-all disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer shrink-0"
                   >
                     {isParsingLink ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
                     ) : (
                       <ArrowRight className="w-4 h-4" />
                     )}
-                    <span>Kiểm tra link</span>
+                    <span>Phân tích link</span>
                   </button>
                 </div>
+
+                <div className="flex flex-wrap gap-1.5 mt-2.5 text-[11px] text-white/50">
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.06]">
+                    YouTube / YT Music (Giữ gốc 100%, siêu tốc)
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.06]">
+                    Spotify
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.06]">
+                    Apple Music
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-white/[0.04] border border-white/[0.06]">
+                    SoundCloud
+                  </span>
+                </div>
+
                 {linkError && (
-                  <p className="text-[12px] text-rose-400 mt-2 flex items-center gap-1.5">
-                    <AlertCircle className="w-3.5 h-3.5" />
+                  <p className="text-[12px] text-rose-400 mt-2.5 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
                     <span>{linkError}</span>
                   </p>
                 )}
@@ -606,9 +763,18 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                       className="w-20 h-20 rounded-xl shadow-md flex-shrink-0"
                     />
                     <div className="min-w-0 flex-1">
-                      <span className="text-[10.5px] uppercase font-semibold text-[#1DB954]">
-                        {parsedPreview.type}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`text-[10.5px] uppercase font-semibold ${previewMeta.accentCls}`}
+                        >
+                          {previewMeta.label} • {parsedPreview.type}
+                        </span>
+                        {parsedPreview.platform === "youtube" && (
+                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-400/30 font-medium">
+                            Import trực tiếp đúng phiên bản gốc
+                          </span>
+                        )}
+                      </div>
                       <h3 className="font-bold text-[16px] text-white truncate">
                         {parsedPreview.title}
                       </h3>
@@ -628,10 +794,10 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                   {/* Sample tracks preview */}
                   <div className="border-t border-white/[0.07] pt-3">
                     <span className="text-[11px] font-semibold text-[#8e8e93] uppercase tracking-wider block mb-2">
-                      Xem trước một số bài hát:
+                      Xem trước danh sách bài hát:
                     </span>
                     <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
-                      {parsedPreview.tracks.slice(0, 5).map((track, i) => (
+                      {parsedPreview.tracks.slice(0, 6).map((track, i) => (
                         <div
                           key={i}
                           className="flex items-center justify-between text-[12px] py-1.5 px-2.5 rounded-lg bg-white/[0.04]"
@@ -639,20 +805,19 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                           <span className="truncate max-w-[280px] font-medium text-white">
                             {i + 1}. {track.title}
                           </span>
-                          <span className="text-[#8e8e93] truncate max-w-[150px]">
+                          <span className="text-[#8e8e93] truncate max-w-[160px]">
                             {track.artist}
                           </span>
                         </div>
                       ))}
-                      {parsedPreview.tracks.length > 5 && (
+                      {parsedPreview.tracks.length > 6 && (
                         <p className="text-center text-[11px] text-[#6e6e73] pt-1">
-                          và {parsedPreview.tracks.length - 5} bài hát khác...
+                          và {parsedPreview.tracks.length - 6} bài hát khác...
                         </p>
                       )}
                     </div>
                   </div>
 
-                  {/* Start Import Action Button */}
                   <div className="pt-1 flex justify-end">
                     <button
                       type="button"
@@ -672,17 +837,18 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
           {activeTab === "account" && !isImporting && (
             <div className="space-y-6">
               {!account ? (
-                /* Not Logged In View */
                 <div className="p-8 rounded-2xl bg-white/[0.04] border border-white/[0.08] text-center space-y-4">
                   <div className="w-14 h-14 rounded-2xl bg-[#1DB954]/15 border border-[#1DB954]/30 flex items-center justify-center mx-auto text-[#1DB954]">
                     <User className="w-7 h-7" />
                   </div>
                   <div className="max-w-md mx-auto space-y-1.5">
-                    <h3 className="font-bold text-[16px] text-white">Đăng nhập tài khoản Spotify</h3>
+                    <h3 className="font-bold text-[16px] text-white">
+                      {isLoadingAccount ? "Đang kiểm tra phiên Spotify..." : "Đăng nhập tài khoản Spotify"}
+                    </h3>
                     <p className="text-[12.5px] text-[#8e8e93] leading-relaxed">
                       Đăng nhập trực tiếp bằng tài khoản Spotify của bạn để tự động nhập{" "}
-                      <strong className="text-white">Bài hát đã thích (Liked Songs)</strong> và danh sách phát riêng tư.
-                      Dữ liệu xác thực được lưu an toàn tại máy tính cá nhân.
+                      <strong className="text-white">Bài hát đã thích (Liked Songs)</strong> và danh
+                      sách phát riêng tư.
                     </p>
                   </div>
 
@@ -708,9 +874,7 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                   </div>
                 </div>
               ) : (
-                /* Logged In View */
                 <div className="space-y-5">
-                  {/* Account Profile Card */}
                   <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-between">
                     <div className="flex items-center gap-3">
                       <TrackThumbnail
@@ -741,7 +905,6 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                     </button>
                   </div>
 
-                  {/* Auto-Sync Toggle Option */}
                   <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-between gap-4">
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2">
@@ -751,7 +914,8 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                         </span>
                       </div>
                       <p className="text-[12px] text-[#8e8e93]">
-                        Mỗi lần khởi động Tày Music, app sẽ tự kiểm tra và cập nhật các bài hát mới từ Spotify.
+                        Mỗi lần khởi động Tày Music, app sẽ tự kiểm tra và cập nhật các bài hát mới
+                        từ Spotify.
                       </p>
                     </div>
 
@@ -766,7 +930,6 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                     </label>
                   </div>
 
-                  {/* Remote Playlists List */}
                   <div className="space-y-3">
                     <div className="flex items-center justify-between">
                       <span className="text-[11.5px] font-semibold text-[#8e8e93] uppercase tracking-wider">
@@ -843,7 +1006,6 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                       </div>
                     )}
 
-                    {/* Sync Selected Playlists Action Button */}
                     <div className="pt-2 flex justify-end">
                       <button
                         type="button"
@@ -858,6 +1020,117 @@ export const SpotifyImportModal: React.FC<SpotifyImportModalProps> = ({
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* TAB 3: Local Audio Files & Folder / USB Importer */}
+          {activeTab === "local" && !isImporting && (
+            <div className="space-y-5">
+              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/[0.08] space-y-4">
+                <div className="space-y-1">
+                  <h3 className="text-[14px] font-bold text-white">
+                    Nhập nhạc có sẵn từ máy tính hoặc USB
+                  </h3>
+                  <p className="text-[12px] text-[#8e8e93]">
+                    Tự động đọc tên bài hát, ca sĩ, thời lượng và ảnh bìa nhúng từ file{" "}
+                    <span className="font-mono text-white/75">.mp3, .m4a, .flac, .wav, .ogg</span>.
+                    Phát trực tiếp hoàn toàn Offline.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap gap-2.5">
+                  <button
+                    type="button"
+                    onClick={handlePickLocalFiles}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-white/[0.09] hover:bg-white/[0.16] border border-white/[0.12] text-white text-[12.5px] font-semibold flex items-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <FileAudio className="w-4 h-4 text-emerald-300" />
+                    <span>Chọn nhiều file nhạc...</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handlePickLocalFolder}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/35 text-emerald-200 text-[12.5px] font-semibold flex items-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                    <span>Chọn cả thư mục / USB...</span>
+                  </button>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="local-import-playlist-name"
+                    className="block text-[12px] font-medium text-[#9a9aa0] mb-1.5"
+                  >
+                    Tên Playlist sau khi nhập (tùy chọn)
+                  </label>
+                  <input
+                    id="local-import-playlist-name"
+                    type="text"
+                    value={localPlaylistName}
+                    onChange={(e) => setLocalPlaylistName(e.target.value)}
+                    placeholder="VD: Nhạc USB trên xe, Nhạc Lossless..."
+                    className="w-full h-10 bg-white/[0.06] border border-white/[0.1] rounded-xl px-4 text-[13px] text-white placeholder-[#6e6e73] focus:outline-none focus:border-emerald-400 transition-colors"
+                  />
+                </div>
+
+                {localError && (
+                  <p className="text-[12px] text-rose-400 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{localError}</span>
+                  </p>
+                )}
+
+                {localPaths.length > 0 && (
+                  <div className="space-y-2 pt-1">
+                    <div className="flex items-center justify-between text-[11.5px] text-white/65">
+                      <span>Đã chọn {localPaths.length} đường dẫn:</span>
+                      <button
+                        type="button"
+                        onClick={() => setLocalPaths([])}
+                        className="text-rose-300 hover:text-rose-200 cursor-pointer"
+                      >
+                        Xóa danh sách
+                      </button>
+                    </div>
+                    <div className="max-h-36 overflow-y-auto space-y-1 pr-1">
+                      {localPaths.map((p) => (
+                        <div
+                          key={p}
+                          className="flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-white/[0.04] border border-white/[0.06] text-[12px]"
+                        >
+                          <span className="truncate font-mono text-white/85" title={p}>
+                            {p}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setLocalPaths((prev) => prev.filter((item) => item !== p))
+                            }
+                            aria-label={`Bỏ ${p}`}
+                            className="text-white/45 hover:text-white shrink-0 cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex justify-end pt-1">
+                  <button
+                    type="button"
+                    onClick={handleImportLocalPaths}
+                    disabled={localPaths.length === 0}
+                    className="min-h-[44px] px-6 py-2.5 rounded-full bg-emerald-400 hover:bg-emerald-300 text-[#0f172a] font-semibold text-[13px] flex items-center gap-2 transition-all disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                  >
+                    <Sparkles className="w-4 h-4" />
+                    <span>Quét &amp; Nhập vào Thư viện</span>
+                  </button>
+                </div>
+              </div>
             </div>
           )}
         </div>

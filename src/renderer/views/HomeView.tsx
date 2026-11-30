@@ -427,7 +427,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 className="text-xs font-medium text-white/65 hover:text-white bg-white/[0.07] hover:bg-white/[0.12] border border-white/[0.08] px-3 py-1.5 rounded-full flex items-center gap-1.5 transition-all cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Nhập từ Spotify</span>
+                <span>Nhập nhạc</span>
               </button>
             )}
           </div>
@@ -474,8 +474,8 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <Plus className="w-5 h-5" />
                 </span>
                 <div>
-                  <p className="text-sm font-semibold">Nhập từ Spotify</p>
-                  <p className="text-xs text-white/45 mt-0.5">Đồng bộ playlist nhanh</p>
+                  <p className="text-sm font-semibold">Nhập nhạc đa nền tảng</p>
+                  <p className="text-xs text-white/45 mt-0.5">YouTube, Spotify, Apple Music, USB</p>
                 </div>
               </button>
             )}

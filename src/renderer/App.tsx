@@ -12,11 +12,15 @@ import { HomeView } from "./views/HomeView.tsx";
 import { SearchView } from "./views/SearchView.tsx";
 import { LibraryView, type LibraryTab } from "./views/LibraryView.tsx";
 import { PlaylistDetailView } from "./views/PlaylistDetailView.tsx";
+import { OnlinePlaylistView } from "./views/OnlinePlaylistView.tsx";
 import { CreatePlaylistModal, AddToPlaylistModal } from "./components/PlaylistModals.tsx";
 import { SpotifyImportModal } from "./components/SpotifyImportModal.tsx";
 import { QuickSwitchModal } from "./components/QuickSwitchModal.tsx";
+import { AudioFxRackModal } from "./components/AudioFxRackModal.tsx";
+import { SoundFileAnalyzerModal } from "./components/SoundFileAnalyzerModal.tsx";
+import { RewrapModal } from "./components/RewrapModal.tsx";
 import { PlaylistPickerProvider } from "./components/PlaylistPickerPopover.tsx";
-import type { ActiveView, Playlist, Song } from "./types.ts";
+import type { ActiveView, OnlinePlaylistItem, Playlist, Song } from "./types.ts";
 
 const MainLayout: React.FC = () => {
   const {
@@ -42,6 +46,10 @@ const MainLayout: React.FC = () => {
 
   const [activeView, setActiveView] = useState<ActiveView>("home");
   const [selectedPlaylistId, setSelectedPlaylistId] = useState<string | null>(null);
+  const [selectedOnlinePlaylist, setSelectedOnlinePlaylist] = useState<{
+    browseId: string;
+    preview?: OnlinePlaylistItem | null;
+  } | null>(null);
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
 
   const [libraryTab, setLibraryTab] = useState<LibraryTab>("all");
@@ -49,6 +57,12 @@ const MainLayout: React.FC = () => {
   const [libraryTabRequestKey, setLibraryTabRequestKey] = useState(0);
 
   const [isSettingsModalOpen, setIsSettingsModalOpen] = useState(false);
+  const [isAudioFxOpen, setIsAudioFxOpen] = useState(false);
+  const [analyzerTarget, setAnalyzerTarget] = useState<{
+    song?: Song | null;
+    filePath?: string | null;
+  } | null>(null);
+  const [isRewrapOpen, setIsRewrapOpen] = useState(false);
   const [settingsPlaybackFocusKey, setSettingsPlaybackFocusKey] = useState(0);
   const [isCreatePlaylistOpen, setIsCreatePlaylistOpen] = useState(false);
   const [isSpotifyModalOpen, setIsSpotifyModalOpen] = useState(false);
@@ -57,6 +71,20 @@ const MainLayout: React.FC = () => {
 
   const refreshPlaylists = useCallback(() => {
     setPlaylistRefreshKey((k) => k + 1);
+  }, []);
+
+  useEffect(() => {
+    const onOpenAnalyzer = (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{ song?: Song | null; filePath?: string | null }>
+      ).detail;
+      setAnalyzerTarget({
+        song: detail?.song ?? null,
+        filePath: detail?.filePath ?? null,
+      });
+    };
+    window.addEventListener("tay-open-sound-analyzer", onOpenAnalyzer);
+    return () => window.removeEventListener("tay-open-sound-analyzer", onOpenAnalyzer);
   }, []);
 
   const openLibraryWithTab = useCallback((tab: LibraryTab) => {
@@ -110,6 +138,18 @@ const MainLayout: React.FC = () => {
         }
         if (quickSwitchTarget) {
           closeQuickSwitch();
+          return;
+        }
+        if (analyzerTarget) {
+          setAnalyzerTarget(null);
+          return;
+        }
+        if (isAudioFxOpen) {
+          setIsAudioFxOpen(false);
+          return;
+        }
+        if (isRewrapOpen) {
+          setIsRewrapOpen(false);
           return;
         }
         if (isSettingsModalOpen) {
@@ -175,6 +215,9 @@ const MainLayout: React.FC = () => {
     setIsFullscreenPlayerOpen,
     quickSwitchTarget,
     closeQuickSwitch,
+    analyzerTarget,
+    isAudioFxOpen,
+    isRewrapOpen,
     isSettingsModalOpen,
     isSpotifyModalOpen,
     isCreatePlaylistOpen,
@@ -199,6 +242,8 @@ const MainLayout: React.FC = () => {
           onOpenLikedSongs={() => openLibraryWithTab("liked")}
           onOpenCreatePlaylist={() => setIsCreatePlaylistOpen(true)}
           onOpenSpotifyImport={() => setIsSpotifyModalOpen(true)}
+          onOpenAudioFx={() => setIsAudioFxOpen(true)}
+          onOpenRewrap={() => setIsRewrapOpen(true)}
           onOpenSettings={() => setIsSettingsModalOpen(true)}
           playlistRefreshKey={playlistRefreshKey}
         />
@@ -207,7 +252,10 @@ const MainLayout: React.FC = () => {
         <div className="flex-1 min-w-0 h-full flex overflow-hidden relative">
           <main className="flex-1 min-w-0 h-full relative flex flex-col overflow-hidden bg-[#0a0a0c]">
             {/* Floating Top Dynamic Island Pill Player */}
-            <PlayerBar sidebarExpanded={sidebarExpanded} />
+            <PlayerBar
+              sidebarExpanded={sidebarExpanded}
+              onOpenAudioFx={() => setIsAudioFxOpen(true)}
+            />
 
             {/* Active Page View */}
             {activeView === "home" && (
@@ -230,6 +278,28 @@ const MainLayout: React.FC = () => {
             {activeView === "search" && (
               <SearchView
                 onAddToPlaylist={setSongForAddToPlaylist}
+                onOpenOnlinePlaylist={(pl) => {
+                  setSelectedOnlinePlaylist({
+                    browseId: pl.browseId || pl.id,
+                    preview: pl,
+                  });
+                  setActiveView("online-playlist");
+                }}
+                sidebarExpanded={sidebarExpanded}
+              />
+            )}
+
+            {activeView === "online-playlist" && selectedOnlinePlaylist && (
+              <OnlinePlaylistView
+                browseId={selectedOnlinePlaylist.browseId}
+                preview={selectedOnlinePlaylist.preview}
+                onBack={() => setActiveView("search")}
+                onAddToPlaylist={setSongForAddToPlaylist}
+                onSavedToLibrary={refreshPlaylists}
+                onOpenSavedPlaylist={(localId) => {
+                  setSelectedPlaylistId(localId);
+                  setActiveView("playlist-detail");
+                }}
                 sidebarExpanded={sidebarExpanded}
               />
             )}
@@ -333,15 +403,33 @@ const MainLayout: React.FC = () => {
         </div>
 
         {/* Fullscreen Now Playing Overlay */}
-        <FullscreenPlayer />
+        <FullscreenPlayer onOpenAudioFx={() => setIsAudioFxOpen(true)} />
 
         {/* Modals */}
         <SettingsModal
           isOpen={isSettingsModalOpen}
           onClose={() => setIsSettingsModalOpen(false)}
           onOpenSpotifyImport={() => setIsSpotifyModalOpen(true)}
+          onOpenAudioFx={() => setIsAudioFxOpen(true)}
           onHistoryCleared={refreshPlaylists}
           focusPlaybackKey={settingsPlaybackFocusKey}
+        />
+
+        <AudioFxRackModal
+          isOpen={isAudioFxOpen}
+          onClose={() => setIsAudioFxOpen(false)}
+        />
+
+        <SoundFileAnalyzerModal
+          isOpen={Boolean(analyzerTarget)}
+          initialSong={analyzerTarget?.song ?? null}
+          initialFilePath={analyzerTarget?.filePath ?? null}
+          onClose={() => setAnalyzerTarget(null)}
+        />
+
+        <RewrapModal
+          isOpen={isRewrapOpen}
+          onClose={() => setIsRewrapOpen(false)}
         />
 
         <CreatePlaylistModal

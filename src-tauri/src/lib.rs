@@ -1,3 +1,4 @@
+mod audio_analyzer;
 mod cipher;
 mod commands;
 mod db;
@@ -10,6 +11,7 @@ mod models;
 mod proxy;
 mod soundcloud;
 mod spotify_webview;
+mod universal_importer;
 mod youtube_webview;
 
 use commands::AppState;
@@ -18,7 +20,8 @@ use importer::{MusicImportService, SpotifyClient};
 use innertube::InnerTube;
 use proxy::LocalStreamProxy;
 use reqwest::Client;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{Emitter, Manager};
 use tokio::time::{sleep, Duration};
 
@@ -144,9 +147,10 @@ pub fn run() {
                 .expect("Failed to create reqwest Client");
 
             let stream_proxy = tauri::async_runtime::block_on(
-                LocalStreamProxy::start_with_downloads(
+                LocalStreamProxy::start_with_downloads_and_db(
                     http_client.clone(),
                     downloader.downloads_dir_handle(),
+                    db.clone(),
                 ),
             )
             .expect("Failed to start LocalStreamProxy");
@@ -164,6 +168,8 @@ pub fn run() {
                 importer,
                 discord_rpc: discord_rpc.clone(),
                 downloader,
+                floating_lyrics_locked: Arc::new(AtomicBool::new(false)),
+                floating_lyrics_snapshot: Arc::new(Mutex::new(None)),
             });
 
             discord_rpc::spawn_background_reconnect(app.handle().clone(), discord_rpc);
@@ -182,12 +188,30 @@ pub fn run() {
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
                 )
             {
+                if let Some(fl) = window.app_handle().get_webview_window("floating-lyrics") {
+                    if fl.close().is_err() {
+                        let _ = fl.destroy();
+                    }
+                }
                 if let Some(state) = window.try_state::<AppState>() {
                     let rpc = state.discord_rpc.clone();
                     std::thread::spawn(move || {
                         rpc.shutdown_sync();
                     });
                 }
+            } else if window.label() == "floating-lyrics"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+            {
+                if let Some(state) = window.try_state::<AppState>() {
+                    state.floating_lyrics_locked.store(false, Ordering::Relaxed);
+                }
+                let _ = window.app_handle().emit(
+                    "floating-lyrics:windowState",
+                    &models::FloatingLyricsWindowState {
+                        visible: false,
+                        locked: false,
+                    },
+                );
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -195,6 +219,8 @@ pub fn run() {
             commands::youtube_search_songs,
             commands::youtube_get_stream,
             commands::youtube_get_lyrics,
+            commands::youtube_get_lyrics_sources,
+            commands::youtube_select_lyrics,
             commands::youtube_get_playlist,
             commands::youtube_get_track_candidates,
             commands::db_upsert_song,
@@ -226,6 +252,11 @@ pub fn run() {
             commands::spotify_cancel_import,
             commands::spotify_get_auto_sync,
             commands::spotify_set_auto_sync,
+            commands::universal_parse_link,
+            commands::universal_import_parsed,
+            commands::pick_local_audio_files,
+            commands::pick_local_audio_folder,
+            commands::import_local_audio_paths,
             commands::youtube_open_login,
             commands::youtube_get_account,
             commands::youtube_logout,
@@ -243,6 +274,21 @@ pub fn run() {
             commands::change_downloads_dir,
             commands::export_user_data_backup,
             commands::import_user_data_backup,
+            commands::db_get_playlist_transitions,
+            commands::db_upsert_playlist_transition,
+            commands::db_delete_playlist_transition,
+            commands::db_get_rewrap_stats,
+            commands::save_png_base64,
+            commands::get_floating_lyrics_state,
+            commands::toggle_floating_lyrics,
+            commands::set_floating_lyrics_lock,
+            commands::sync_floating_lyrics,
+            commands::get_floating_lyrics_snapshot,
+            commands::floating_lyrics_control,
+            commands::analyze_track_audio,
+            commands::pick_and_analyze_audio_file,
+            commands::get_online_playlist,
+            commands::open_windows_sound_mixer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -388,6 +434,7 @@ mod tests {
 
         let lyrics = LyricsHelper::get_lyrics(
             &client,
+            Some(&inner),
             &first.title,
             first.artists.first().map(|a| a.name.as_str()).unwrap_or(""),
             first.duration.map(|d| d as f64),
@@ -1192,5 +1239,523 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_a);
         let _ = std::fs::remove_dir_all(&dir_b);
         let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn test_lyrics_query_sanitizer_and_language_guard() {
+        assert_eq!(
+            lyrics::LyricsUtils::clean_title("Cắt Đôi Nỗi Sầu (Lofi Chill Ver.) [Lyrics]"),
+            "Cắt Đôi Nỗi Sầu"
+        );
+        assert_eq!(
+            lyrics::LyricsUtils::clean_title("Nơi Này Có Anh - Lofi Mix"),
+            "Nơi Này Có Anh"
+        );
+        let variants = lyrics::LyricsUtils::build_query_variants(
+            "Chạy Ngay Đi (Remix)",
+            "Sơn Tùng M-TP feat. Onionn",
+        );
+        assert!(variants.len() >= 2);
+        assert_eq!(variants[1], ("Chạy Ngay Đi".to_string(), "Sơn Tùng M-TP".to_string()));
+
+        // Reject Chinese phonetic/translation lyrics (>30% CJK) from KuGou/NetEase on non-CJK track
+        let fake_cjk = "[00:01.00] 不要再哭泣我的朋友啊我在你身边\n[00:04.00] 夜空中的星星一直闪耀着光芒";
+        assert!(!lyrics::LyricsUtils::passes_language_guard(
+            "Cắt Đôi Nỗi Sầu",
+            "Tăng Duy Tân",
+            "KuGou",
+            fake_cjk,
+        ));
+        assert!(!lyrics::LyricsUtils::passes_language_guard(
+            "Shape of You",
+            "Ed Sheeran",
+            "NetEase",
+            fake_cjk,
+        ));
+
+        // Allow Vietnamese / English lyrics
+        let valid_vi = "[00:01.00] Cắt đôi nỗi sầu anh buông tay cắt đôi nỗi sầu";
+        assert!(lyrics::LyricsUtils::passes_language_guard(
+            "Cắt Đôi Nỗi Sầu",
+            "Tăng Duy Tân",
+            "KuGou",
+            valid_vi,
+        ));
+
+        // Allow CJK lyrics when the track title/artist itself is CJK
+        assert!(lyrics::LyricsUtils::passes_language_guard(
+            "孤勇者",
+            "陈奕迅",
+            "NetEase",
+            fake_cjk,
+        ));
+
+        assert!(lyrics::LyricsUtils::passes_duration_guard(Some(210.0), Some(220.0)));
+        assert!(!lyrics::LyricsUtils::passes_duration_guard(Some(120.0), Some(220.0)));
+    }
+
+    #[test]
+    fn test_youtube_captions_json3_and_xml_to_lrc() {
+        let json3 = r#"{
+            "events": [
+                { "tStartMs": 1250, "segs": [{ "utf8": "Line one " }, { "utf8": "hello" }] },
+                { "tStartMs": 5400, "segs": [{ "utf8": "Line two\nworld" }] }
+            ]
+        }"#;
+        let lrc1 = lyrics::LyricsUtils::parse_youtube_json3_to_lrc(json3).expect("json3 to lrc");
+        assert!(lrc1.contains("[00:01.25] Line one hello"));
+        assert!(lrc1.contains("[00:05.40] Line two world"));
+
+        let xml = r#"<transcript><text start="2.5" dur="3">First &amp; line</text><text start="7.12" dur="2">Second line</text></transcript>"#;
+        let lrc2 = lyrics::LyricsUtils::parse_youtube_xml_to_lrc(xml).expect("xml to lrc");
+        assert!(lrc2.contains("[00:02.50] First & line"));
+        assert!(lrc2.contains("[00:07.12] Second line"));
+    }
+
+    #[test]
+    fn test_universal_url_detection_and_apple_music_parser() {
+        assert_eq!(
+            universal_importer::detect_platform_from_url("https://music.youtube.com/playlist?list=PLabc123_XY"),
+            Some("youtube")
+        );
+        assert_eq!(
+            universal_importer::extract_youtube_playlist_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabc123_XY"),
+            Some("PLabc123_XY".to_string())
+        );
+        assert_eq!(
+            universal_importer::detect_platform_from_url("https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M"),
+            Some("spotify")
+        );
+        assert_eq!(
+            universal_importer::detect_platform_from_url("https://music.apple.com/vn/playlist/top-hits/pl.u-123"),
+            Some("apple_music")
+        );
+        assert_eq!(
+            universal_importer::detect_platform_from_url("https://soundcloud.com/user/sets/chill-mix"),
+            Some("soundcloud")
+        );
+
+        let apple_html = r#"
+        <html><head>
+          <meta property="og:title" content="Nhạc Chill Việt on Apple Music" />
+          <meta property="og:image" content="https://example.com/art.jpg" />
+          <script type="application/ld+json">{
+            "@type": "MusicPlaylist",
+            "name": "Nhạc Chill Việt",
+            "track": [
+              { "name": "Lạ Lùng", "byArtist": { "name": "Vũ." }, "duration": "PT4M21S" },
+              { "name": "1 Phút", "byArtist": [{ "name": "Andiez" }], "duration": "PT6M15S" }
+            ]
+          }</script>
+        </head></html>"#;
+        let parsed = universal_importer::parse_apple_music_html(
+            apple_html,
+            "https://music.apple.com/vn/playlist/nhac-chill/pl.123",
+        )
+        .expect("parse apple html");
+        assert_eq!(parsed.platform.as_deref(), Some("apple_music"));
+        assert_eq!(parsed.title, "Nhạc Chill Việt");
+        assert_eq!(parsed.tracks.len(), 2);
+        assert_eq!(parsed.tracks[0].artist, "Vũ.");
+        assert_eq!(parsed.tracks[0].duration_ms, Some(261_000));
+    }
+
+    #[tokio::test]
+    async fn test_local_file_import_and_proxy_streaming() {
+        let now = db::now_ms();
+        let app_data = std::env::temp_dir().join(format!("tay_local_imp_{now}"));
+        let src_dir = app_data.join("usb_folder");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let sample_mp3: Vec<u8> = (0..=255u8).cycle().take(2048).collect();
+        std::fs::write(src_dir.join("Nàng Thơ - Hoàng Dũng.mp3"), &sample_mp3).unwrap();
+
+        let db = Arc::new(MochyDatabase::open(app_data.join("test.db")).unwrap());
+        let dl_dir = Arc::new(tokio::sync::RwLock::new(app_data.join("downloads")));
+        let client = Client::new();
+        let proxy = LocalStreamProxy::start_with_downloads_and_db(client.clone(), dl_dir, db.clone())
+            .await
+            .expect("proxy with db");
+
+        let res = universal_importer::import_local_audio_paths(
+            &db,
+            &proxy,
+            &app_data,
+            vec![src_dir.to_string_lossy().to_string()],
+            None,
+            |_| {},
+        )
+        .await
+        .expect("import local dir");
+
+        assert_eq!(res.matched, 1);
+        assert_eq!(res.total, 1);
+        assert_eq!(res.playlist_name.as_deref(), Some("usb_folder"));
+        let pl_songs = db.get_playlist_songs(res.playlist_id.as_deref().unwrap()).unwrap();
+        assert_eq!(pl_songs.len(), 1);
+        assert_eq!(pl_songs[0].title, "Nàng Thơ");
+        assert_eq!(pl_songs[0].artists[0].name, "Hoàng Dũng");
+
+        let stream_res = client
+            .get(proxy.get_local_audio_url(&pl_songs[0].id))
+            .header("Range", "bytes=0-511")
+            .send()
+            .await
+            .expect("stream local imported file");
+        assert_eq!(stream_res.status().as_u16(), 206);
+        assert_eq!(
+            stream_res.headers().get("content-type").and_then(|v| v.to_str().ok()),
+            Some("audio/mpeg")
+        );
+        assert_eq!(stream_res.bytes().await.unwrap().len(), 512);
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&app_data);
+    }
+
+    #[test]
+    fn test_backup_export_strips_sensitive_keys() {
+        let now = db::now_ms();
+        let tmp = std::env::temp_dir().join(format!("tay_backup_sec_{now}.db"));
+        let db = MochyDatabase::open(&tmp).expect("open db");
+
+        db.set_setting("spotify_auto_sync", "true").unwrap();
+        db.set_setting("youtube_auth", "{\"cookie\":\"SAPISID=secret123\"}").unwrap();
+        db.set_setting("spotify_account", "{\"sp_dc\":\"topsecret\"}").unwrap();
+
+        let unsafe_frontend = serde_json::json!({
+            "streamQuality": "HIGH",
+            "crossfadeCurve": "slow-lofi",
+            "lyricsFontFamily": "serif",
+            "youtubeCookie": "SAPISID=abc; HSID=xyz",
+            "accessToken": "ya29.secret_token",
+            "apiKey": "AIzaSySecret",
+            "nested": {
+                "safeFlag": true,
+                "sp_dc": "secret_sp_dc",
+                "rawHeader": "SAPISIDHASH 123_abc",
+                "audioFx": { "bypass": false }
+            },
+            "accounts": [
+                { "name": "ok", "authToken": "drop_me" }
+            ]
+        });
+
+        let exported = db.export_backup_json(Some(unsafe_frontend)).expect("export backup");
+        let serialized = serde_json::to_string(&exported).unwrap();
+
+        assert!(!serialized.contains("SAPISID"));
+        assert!(!serialized.contains("ya29.secret_token"));
+        assert!(!serialized.contains("AIzaSySecret"));
+        assert!(!serialized.contains("secret_sp_dc"));
+        assert!(!serialized.contains("drop_me"));
+        assert!(!serialized.contains("youtube_auth"));
+        assert!(!serialized.contains("spotify_account"));
+
+        assert_eq!(exported["frontendSettings"]["streamQuality"], "HIGH");
+        assert_eq!(exported["frontendSettings"]["crossfadeCurve"], "slow-lofi");
+        assert_eq!(exported["frontendSettings"]["nested"]["safeFlag"], true);
+        assert_eq!(exported["frontendSettings"]["nested"]["audioFx"]["bypass"], false);
+        assert_eq!(exported["dbSettings"]["spotify_auto_sync"], "true");
+
+        drop(db);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_playlist_transitions_crud_and_backup_roundtrip() {
+        let now = db::now_ms();
+        let tmp = std::env::temp_dir().join(format!("tay_tr_crud_{now}.db"));
+        let db = MochyDatabase::open(&tmp).expect("open db");
+
+        let pl = db.create_playlist("Mix Chill", None, None, None).unwrap();
+        let saved = db
+            .upsert_playlist_transition(&models::PlaylistTransition {
+                playlist_id: pl.id.clone(),
+                from_track_id: "trackA11111".to_string(),
+                to_track_id: "trackB22222".to_string(),
+                fade_out_before_end_sec: 9.5,
+                entry_offset_sec: 12.0,
+                overlap_sec: 7.5,
+                curve: "slow-lofi".to_string(),
+                updated_at: 0,
+            })
+            .unwrap();
+        assert_eq!(saved.curve, "slow-lofi");
+        assert_eq!(saved.entry_offset_sec, 12.0);
+
+        let list = db.get_playlist_transitions(&pl.id).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].overlap_sec, 7.5);
+
+        let backup = db.export_backup_json(None).unwrap();
+        assert_eq!(backup["playlistTransitions"].as_array().unwrap().len(), 1);
+
+        assert!(db
+            .delete_playlist_transition(&pl.id, "trackA11111", "trackB22222")
+            .unwrap());
+        assert!(db.get_playlist_transitions(&pl.id).unwrap().is_empty());
+
+        let tmp2 = std::env::temp_dir().join(format!("tay_tr_imp_{now}.db"));
+        let db2 = MochyDatabase::open(&tmp2).expect("open db2");
+        db2.import_backup_json(&backup).unwrap();
+        let pl2 = db2
+            .find_playlist_by_name("Mix Chill")
+            .unwrap()
+            .expect("imported playlist exists");
+        let restored = db2.get_playlist_transitions(&pl2.id).unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].curve, "slow-lofi");
+
+        drop(db);
+        drop(db2);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&tmp2);
+    }
+
+    #[test]
+    fn test_rewrap_stats_aggregation() {
+        let now = db::now_ms();
+        let tmp = std::env::temp_dir().join(format!("tay_rewrap_{now}.db"));
+        let db = MochyDatabase::open(&tmp).expect("open db");
+
+        db.upsert_song_value(&serde_json::json!({
+            "id": "trackLofi01",
+            "title": "Mưa Đêm Lofi Chill",
+            "artists": [{ "name": "Andiez" }],
+            "duration": 210
+        }))
+        .unwrap();
+        db.upsert_song_value(&serde_json::json!({
+            "id": "trackSad002",
+            "title": "Nàng Thơ Ballad",
+            "artists": [{ "name": "Hoàng Dũng" }],
+            "duration": 240
+        }))
+        .unwrap();
+
+        db.add_history("trackLofi01", 180, None).unwrap();
+        db.add_history("trackLofi01", 120, None).unwrap();
+        db.add_history("trackSad002", 200, None).unwrap();
+
+        let stats = db.get_rewrap_stats().unwrap();
+        assert_eq!(stats.total_listen_secs, 500);
+        assert_eq!(stats.total_plays, 3);
+        assert_eq!(stats.unique_songs, 2);
+        assert_eq!(stats.top_tracks.len(), 2);
+        assert_eq!(stats.top_tracks[0].song_id, "trackLofi01");
+        assert_eq!(stats.top_tracks[0].play_count, 2);
+        assert_eq!(stats.top_artists[0].name, "Andiez");
+        assert_eq!(stats.top_artists[0].listen_secs, 300);
+        assert_eq!(stats.samples.len(), 2);
+
+        drop(db);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_audio_analyzer_cutoff_and_upscale_detection() {
+        use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+        use base64::Engine;
+
+        let sr = 44_100u32;
+        let num_samples = sr as usize * 2;
+
+        // 1. Genuine full-band signal (harmonics reaching ~20.4 kHz)
+        let mut full_band = vec![0.0f32; num_samples];
+        for (i, s) in full_band.iter_mut().enumerate() {
+            let t = i as f64 / sr as f64;
+            let mut v = 0.0f64;
+            let mut f = 440.0f64;
+            while f <= 20_400.0 {
+                v += 0.04 * (2.0 * std::f64::consts::PI * f * t).sin();
+                f += 450.0;
+            }
+            *s = (v * 0.4) as f32;
+        }
+        let full_report = audio_analyzer::analyze_pcm_samples(&full_band, sr);
+        assert_eq!(full_report.spectrogram_cols, 160);
+        assert_eq!(full_report.spectrogram_rows, 96);
+        let decoded = BASE64_STANDARD.decode(&full_report.spectrogram_b64).unwrap();
+        assert_eq!(decoded.len(), 160 * 96);
+        assert!(
+            full_report.cutoff_hz >= 19_000,
+            "expected full-band cutoff >= 19000, got {}",
+            full_report.cutoff_hz
+        );
+        let (verdict_full, _) =
+            audio_analyzer::classify_authenticity("FLAC", 950, sr, full_report.cutoff_hz);
+        assert_eq!(verdict_full, "authentic");
+
+        // 2. Band-limited signal cut sharply at 15.2 kHz inside a FLAC container (upscaled fake)
+        let mut upscaled_fake = vec![0.0f32; num_samples];
+        for (i, s) in upscaled_fake.iter_mut().enumerate() {
+            let t = i as f64 / sr as f64;
+            let mut v = 0.0f64;
+            let mut f = 440.0f64;
+            while f <= 15_200.0 {
+                v += 0.04 * (2.0 * std::f64::consts::PI * f * t).sin();
+                f += 450.0;
+            }
+            *s = (v * 0.4) as f32;
+        }
+        let up_report = audio_analyzer::analyze_pcm_samples(&upscaled_fake, sr);
+        assert!(
+            up_report.cutoff_hz <= 16_200 && up_report.cutoff_hz >= 14_000,
+            "expected upscaled cutoff near 15.2 kHz, got {}",
+            up_report.cutoff_hz
+        );
+        let (verdict_up, _) =
+            audio_analyzer::classify_authenticity("FLAC", 950, sr, up_report.cutoff_hz);
+        assert_eq!(verdict_up, "upscaled");
+    }
+
+    #[test]
+    fn test_search_filter_constants_and_playlist_parsing() {
+        use innertube::YouTube;
+        assert_eq!(YouTube::FILTER_SONG, "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D");
+        assert_eq!(YouTube::FILTER_VIDEO, "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D");
+        assert_eq!(YouTube::FILTER_ALBUM, "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D");
+        assert_eq!(YouTube::FILTER_ARTIST, "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D");
+        assert_eq!(
+            YouTube::FILTER_FEATURED_PLAYLIST,
+            "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D"
+        );
+        assert_eq!(
+            YouTube::FILTER_COMMUNITY_PLAYLIST,
+            "EgeKAQQoAEABagoQAxAEEAoQCRAF"
+        );
+
+        assert_eq!(YouTube::format_duration_sec(8100), "2:15:00");
+        assert_eq!(YouTube::format_duration_sec(1938), "32:18");
+
+        // 1. Summary Playlist ("Playlist • Chill Station • 14 bài hát")
+        let pl_summary = serde_json::json!({
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Lofi Night Mix" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                { "text": "Playlist" },
+                                { "text": " • " },
+                                { "text": "Chill Station" },
+                                { "text": " • " },
+                                { "text": "14 bài hát" }
+                            ]
+                        }
+                    }
+                }
+            ],
+            "navigationEndpoint": {
+                "browseEndpoint": {
+                    "browseId": "VLPL12345",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                            "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                        }
+                    }
+                }
+            },
+            "thumbnail": {
+                "musicThumbnailRenderer": {
+                    "thumbnail": {
+                        "thumbnails": [{ "url": "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg" }]
+                    }
+                }
+            }
+        });
+        let parsed_pl1 = YouTube::parse_responsive_list_item(&pl_summary).expect("parse summary pl");
+        assert_eq!(parsed_pl1["kind"], "playlist");
+        assert_eq!(parsed_pl1["browseId"], "VLPL12345");
+        assert_eq!(parsed_pl1["author"], "Chill Station");
+        assert_eq!(parsed_pl1["songCountText"], "14 bài hát");
+
+        // 2. Filtered Community Playlist ("DJ Mix • 42 songs")
+        let pl_filtered = serde_json::json!({
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "Nightlife Club 2026" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                { "text": "DJ Mix" },
+                                { "text": " • " },
+                                { "text": "42 songs" }
+                            ]
+                        }
+                    }
+                }
+            ],
+            "navigationEndpoint": {
+                "browseEndpoint": {
+                    "browseId": "VLPL99999",
+                    "browseEndpointContextSupportedConfigs": {
+                        "browseEndpointContextMusicConfig": {
+                            "pageType": "MUSIC_PAGE_TYPE_PLAYLIST"
+                        }
+                    }
+                }
+            }
+        });
+        let parsed_pl2 = YouTube::parse_responsive_list_item(&pl_filtered).expect("parse filtered pl");
+        assert_eq!(parsed_pl2["kind"], "playlist");
+        assert_eq!(parsed_pl2["author"], "DJ Mix");
+        assert_eq!(parsed_pl2["songCountText"], "42 songs");
+
+        // 3. Long 2h15m Mix Video ("Video • Lofi Channel • 2:15:00", nested MUSIC_VIDEO_TYPE_UGC)
+        let long_mix = serde_json::json!({
+            "playlistItemData": { "videoId": "abcdefghijk" },
+            "flexColumns": [
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": { "runs": [{ "text": "2 Hour Chill Lofi Mix" }] }
+                    }
+                },
+                {
+                    "musicResponsiveListItemFlexColumnRenderer": {
+                        "text": {
+                            "runs": [
+                                { "text": "Video" },
+                                { "text": " • " },
+                                { "text": "Lofi Channel" },
+                                { "text": " • " },
+                                { "text": "2:15:00" }
+                            ]
+                        }
+                    }
+                }
+            ],
+            "overlay": {
+                "musicItemThumbnailOverlayRenderer": {
+                    "content": {
+                        "musicPlayButtonRenderer": {
+                            "playNavigationEndpoint": {
+                                "watchEndpoint": {
+                                    "videoId": "abcdefghijk",
+                                    "watchEndpointMusicSupportedConfigs": {
+                                        "watchEndpointMusicConfig": {
+                                            "musicVideoType": "MUSIC_VIDEO_TYPE_UGC"
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let parsed_vid = YouTube::parse_responsive_list_item(&long_mix).expect("parse long mix");
+        assert_eq!(parsed_vid["duration"], 8100);
+        assert_eq!(parsed_vid["durationText"], "2:15:00");
+        assert_eq!(parsed_vid["isVideoSong"], true);
+        assert_eq!(parsed_vid["artists"][0]["name"], "Lofi Channel");
     }
 }

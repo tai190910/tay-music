@@ -1,6 +1,6 @@
 // src/renderer/components/PlayerBar.tsx
 
-import React, { useRef, useEffect, useCallback } from "react";
+import React, { useRef, useEffect, useCallback, useState } from "react";
 import {
   Play,
   Pause,
@@ -17,18 +17,27 @@ import {
   Maximize2,
   Plus,
   WifiOff,
+  SlidersHorizontal,
+  Captions,
+  Unlock,
+  Activity,
 } from "lucide-react";
 import { usePlayer } from "../context/PlayerContext.tsx";
 import { TrackThumbnail } from "./TrackThumbnail.tsx";
 import { DownloadButton } from "./DownloadButton.tsx";
 import { usePlaylistPicker } from "./PlaylistPickerPopover.tsx";
+import { AudioDeviceIcon, AudioOutputPopover } from "./AudioOutputPopover.tsx";
 import appIcon from "../assets/app-icon.png";
 
 interface PlayerBarProps {
   sidebarExpanded?: boolean;
+  onOpenAudioFx?: () => void;
 }
 
-export const PlayerBar: React.FC<PlayerBarProps> = ({ sidebarExpanded = false }) => {
+export const PlayerBar: React.FC<PlayerBarProps> = ({
+  sidebarExpanded = false,
+  onOpenAudioFx,
+}) => {
   const {
     audioRef,
     activeDeck,
@@ -52,11 +61,21 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({ sidebarExpanded = false })
     toggleRightDrawer,
     setIsFullscreenPlayerOpen,
     openQuickSwitch,
+    audioFx,
+    floatingLyricsState,
+    toggleFloatingLyrics,
+    setFloatingLyricsLock,
+    selectedOutputDeviceId,
+    selectedOutputDeviceLabel,
+    selectedOutputDeviceKind,
   } = usePlayer();
   const { openPlaylistPicker } = usePlaylistPicker();
 
   const progressFillRef = useRef<HTMLDivElement | null>(null);
   const rangeInputRef = useRef<HTMLInputElement | null>(null);
+  const outputBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [isOutputOpen, setIsOutputOpen] = useState(false);
+  const [outputAnchorRect, setOutputAnchorRect] = useState<DOMRect | null>(null);
   const isDraggingRef = useRef<boolean>(false);
   const prevSongIdRef = useRef<string | undefined>(currentSong?.id);
 
@@ -352,6 +371,97 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({ sidebarExpanded = false })
             <MessageSquareQuote className="w-3.5 h-3.5" />
           </button>
 
+          <button
+            type="button"
+            onClick={() => toggleFloatingLyrics()}
+            title={
+              floatingLyricsState.visible
+                ? "Ẩn lời nổi màn hình (Floating Lyrics)"
+                : "Hiện lời nổi màn hình (Always-on-Top)"
+            }
+            aria-label="Lời nổi màn hình"
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              floatingLyricsState.visible
+                ? "bg-white/[0.18] text-emerald-300"
+                : "text-white/55 hover:text-white hover:bg-white/[0.08]"
+            }`}
+          >
+            <Captions className="w-3.5 h-3.5" />
+          </button>
+
+          {floatingLyricsState.visible && floatingLyricsState.locked && (
+            <button
+              type="button"
+              onClick={() => setFloatingLyricsLock(false)}
+              title="Mở khóa xuyên chuột cho cửa sổ Lời nổi"
+              aria-label="Mở khóa lời nổi"
+              className="px-2.5 h-7 rounded-full bg-amber-500 text-black hover:bg-amber-400 text-[11px] font-bold flex items-center gap-1 transition-colors cursor-pointer shadow-sm"
+            >
+              <Unlock className="w-3 h-3" />
+              <span className="hidden lg:inline">Mở khóa lời</span>
+            </button>
+          )}
+
+          {onOpenAudioFx && (
+            <button
+              type="button"
+              onClick={onOpenAudioFx}
+              title="Audio FX Lab (10-Band EQ, Warmth, Reverb, 8D)"
+              aria-label="Mở Audio FX Lab"
+              className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+                !audioFx.bypass &&
+                (audioFx.eq.enabled ||
+                  audioFx.colour.enabled ||
+                  audioFx.reverb.enabled ||
+                  audioFx.spatial8d.enabled)
+                  ? "bg-emerald-500/20 text-emerald-300"
+                  : "text-white/55 hover:text-white hover:bg-white/[0.08]"
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() =>
+              window.dispatchEvent(
+                new CustomEvent("tay-open-sound-analyzer", {
+                  detail: { song: currentSong },
+                }),
+              )
+            }
+            title="Phân tích phổ tần file nhạc (Spectrogram)"
+            aria-label="Phân tích phổ tần file nhạc"
+            className="w-8 h-8 rounded-full flex items-center justify-center text-white/55 hover:text-sky-300 hover:bg-white/[0.08] transition-colors cursor-pointer"
+          >
+            <Activity className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            ref={outputBtnRef}
+            type="button"
+            onClick={() => {
+              if (outputBtnRef.current) {
+                setOutputAnchorRect(outputBtnRef.current.getBoundingClientRect());
+              }
+              setIsOutputOpen((prev) => !prev);
+            }}
+            title={
+              selectedOutputDeviceId
+                ? `Thiết bị phát: ${selectedOutputDeviceLabel}`
+                : "Chọn thiết bị phát âm thanh (Loa / Tai nghe)"
+            }
+            aria-label="Chọn thiết bị phát âm thanh"
+            className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
+              selectedOutputDeviceId
+                ? "bg-sky-500/20 text-sky-300"
+                : "text-white/55 hover:text-white hover:bg-white/[0.08]"
+            }`}
+          >
+            <AudioDeviceIcon kind={selectedOutputDeviceKind} className="w-3.5 h-3.5" />
+          </button>
+
           {currentSong && (
             <button
               type="button"
@@ -395,6 +505,11 @@ export const PlayerBar: React.FC<PlayerBarProps> = ({ sidebarExpanded = false })
         </div>
       </div>
       </header>
+      <AudioOutputPopover
+        isOpen={isOutputOpen}
+        anchorRect={outputAnchorRect}
+        onClose={() => setIsOutputOpen(false)}
+      />
     </div>
   );
 };

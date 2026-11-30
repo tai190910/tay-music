@@ -1,3 +1,4 @@
+use crate::db::MochyDatabase;
 use crate::downloader::{INDEX_FILE_NAME, META_DIR_NAME};
 use axum::{
     body::Body,
@@ -83,6 +84,22 @@ impl LocalStreamProxy {
         client: Client,
         downloads_dir: Arc<RwLock<PathBuf>>,
     ) -> Result<Self, String> {
+        Self::start_internal(client, downloads_dir, None).await
+    }
+
+    pub async fn start_with_downloads_and_db(
+        client: Client,
+        downloads_dir: Arc<RwLock<PathBuf>>,
+        db: Arc<MochyDatabase>,
+    ) -> Result<Self, String> {
+        Self::start_internal(client, downloads_dir, Some(db)).await
+    }
+
+    async fn start_internal(
+        client: Client,
+        downloads_dir: Arc<RwLock<PathBuf>>,
+        db: Option<Arc<MochyDatabase>>,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(|e| format!("Failed to bind LocalStreamProxy: {e}"))?;
@@ -95,6 +112,7 @@ impl LocalStreamProxy {
             port,
             client: client.clone(),
             downloads_dir: downloads_dir.clone(),
+            db,
         });
 
         let app = Router::new()
@@ -192,6 +210,7 @@ struct ProxyState {
     port: u16,
     client: Client,
     downloads_dir: Arc<RwLock<PathBuf>>,
+    db: Option<Arc<MochyDatabase>>,
 }
 
 fn cors_builder(status: StatusCode) -> axum::http::response::Builder {
@@ -767,12 +786,16 @@ fn mime_for_audio_path(path: &Path, hint: Option<&str>) -> &'static str {
     match ext.as_deref() {
         Some("mp3") => "audio/mpeg",
         Some("m4a") | Some("mp4") => "audio/mp4",
+        Some("flac") => "audio/flac",
+        Some("wav") => "audio/wav",
         Some("webm") => "audio/webm",
         Some("opus") | Some("ogg") => "audio/ogg",
         Some("aac") => "audio/aac",
         _ => match hint.unwrap_or("") {
             "audio/mpeg" | "audio/mp3" => "audio/mpeg",
             "audio/mp4" => "audio/mp4",
+            "audio/flac" => "audio/flac",
+            "audio/wav" => "audio/wav",
             "audio/webm" => "audio/webm",
             "audio/ogg" => "audio/ogg",
             "audio/aac" => "audio/aac",
@@ -865,10 +888,24 @@ async fn handle_local_audio(
     };
 
     let dir = state.downloads_dir.read().await.clone();
-    let resolved = match resolve_local_audio_from_index(&dir, &decoded).await {
-        Some(found) => Some(found),
-        None => find_local_audio_file(&dir, &stem),
-    };
+    let mut resolved = None;
+    if decoded.starts_with("local:") {
+        if let Some(ref db) = state.db {
+            if let Ok(Some(rec)) = db.get_local_file(&decoded) {
+                let p = PathBuf::from(&rec.file_path);
+                if p.is_file() {
+                    let mime = mime_for_audio_path(&p, Some(&rec.mime_type));
+                    resolved = Some((p, mime));
+                }
+            }
+        }
+    }
+    if resolved.is_none() {
+        resolved = match resolve_local_audio_from_index(&dir, &decoded).await {
+            Some(found) => Some(found),
+            None => find_local_audio_file(&dir, &stem),
+        };
+    }
     let Some((file_path, content_type)) = resolved else {
         return cors_builder(StatusCode::NOT_FOUND)
             .body(Body::from("Local track not found"))
@@ -1019,6 +1056,26 @@ async fn handle_local_cover(
     };
 
     let dir = state.downloads_dir.read().await.clone();
+    if decoded.starts_with("local:") {
+        if let Some(ref db) = state.db {
+            if let Ok(Some(rec)) = db.get_local_file(&decoded) {
+                if let Some(ref cp) = rec.cover_path {
+                    let p = PathBuf::from(cp);
+                    if p.is_file() {
+                        if let Ok(bytes) = tokio::fs::read(&p).await {
+                            let mime = mime_for_image_path(&p);
+                            return cors_builder(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, mime)
+                                .header(header::CONTENT_LENGTH, bytes.len().to_string())
+                                .header(header::CACHE_CONTROL, "public, max-age=86400")
+                                .body(Body::from(bytes))
+                                .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(entry) = read_proxy_index_entry(&dir, &decoded).await {
         if let Some(ref cf) = entry.cover_file {
             for candidate in [dir.join(cf), dir.join(META_DIR_NAME).join(cf)] {

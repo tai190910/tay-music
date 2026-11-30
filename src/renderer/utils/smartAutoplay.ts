@@ -362,7 +362,7 @@ export async function findAutoplayRecommendation(
         await new Promise((r) => setTimeout(r, 250));
         try {
           const general = await window.mochyApi.search(query);
-          const list = Array.isArray(general) ? general : general?.songs || general?.videos || general?.items || [];
+          const list = Array.isArray(general) ? general : [...(general?.songs ?? []), ...(general?.videos ?? [])];
           clean = filterCleanCandidates(
             list,
             seedSong,

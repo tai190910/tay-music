@@ -2,24 +2,29 @@ use crate::downloader::DownloadManager;
 use crate::innertube::{InnerTube, YTPlayerUtils, YouTube};
 use crate::lyrics::{LyricsHelper, LyricsUtils};
 use crate::models::{
-    AutoSyncSettings, BackupImportResult, CandidateResult, DbHistoryEvent, DbLyricsCache,
-    DbPlaylist, DbSong, DiscordRpcStatus, DownloadedTrack, ImportResult, LyricsResult,
-    ParsedImport, PlaybackData, PlaylistPageResult, SongItem, SpotifyAccountInfo,
-    SpotifyRemotePlaylist, StorageInfo, TrackCandidateQuery, YouTubeAccountInfo,
+    AudioFileAnalysis, AutoSyncSettings, BackupImportResult, CandidateResult, DbHistoryEvent,
+    DbLyricsCache, DbPlaylist, DbSong, DiscordRpcStatus, DownloadedTrack, FloatingLyricsPayload,
+    FloatingLyricsWindowState, ImportResult, LyricsResult, MultiSearchResponse,
+    OnlinePlaylistDetail, ParsedImport, PlaybackData, PlaylistPageResult, PlaylistTransition,
+    RewrapStats, SongItem, SpotifyAccountInfo, SpotifyRemotePlaylist, StorageInfo,
+    TrackCandidateQuery, YouTubeAccountInfo,
 };
 use crate::discord_rpc::{DiscordRpcManager, PresenceSnapshot};
 use crate::proxy::LocalStreamProxy;
 use crate::soundcloud;
 use crate::spotify_webview;
+use crate::universal_importer;
 use crate::youtube_webview;
 use crate::importer::{MusicImportService, SpotifyClient, TrackMatcher};
 use crate::db::MochyDatabase;
+use base64::Engine as _;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
-use tauri::{AppHandle, Emitter, State};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
@@ -31,17 +36,26 @@ pub struct AppState {
     pub importer: Arc<MusicImportService>,
     pub discord_rpc: Arc<DiscordRpcManager>,
     pub downloader: Arc<DownloadManager>,
+    pub floating_lyrics_locked: Arc<AtomicBool>,
+    pub floating_lyrics_snapshot: Arc<Mutex<Option<FloatingLyricsPayload>>>,
 }
 
 #[tauri::command]
-pub async fn youtube_search(state: State<'_, AppState>, query: String) -> Result<Value, String> {
-    match YouTube::search(&state.inner_tube, &query, None).await {
-        Ok(res) => Ok(serde_json::to_value(res).unwrap_or_else(|_| json!({ "items": [] }))),
-        Err(err) => {
-            log::error!("[IPC] youtube_search error: {err}");
-            Ok(json!({ "songs": [], "albums": [], "playlists": [], "artists": [], "items": [] }))
-        }
-    }
+pub async fn youtube_search(
+    state: State<'_, AppState>,
+    query: String,
+    filter: Option<String>,
+) -> Result<MultiSearchResponse, String> {
+    let filter_str = filter.as_deref().unwrap_or("all");
+    YouTube::search_filtered(&state.inner_tube, query.trim(), filter_str).await
+}
+
+#[tauri::command]
+pub async fn get_online_playlist(
+    state: State<'_, AppState>,
+    browse_id: String,
+) -> Result<OnlinePlaylistDetail, String> {
+    YouTube::get_online_playlist(&state.inner_tube, &browse_id).await
 }
 
 fn rank_vocal_priority(query_norm: &str, items: &mut Vec<SongItem>) {
@@ -259,6 +273,50 @@ pub async fn youtube_get_stream(
     quality: Option<String>,
 ) -> Result<PlaybackData, String> {
     let vid = video_id.trim().to_string();
+    if vid.starts_with("local:") {
+        let rec = state
+            .db
+            .get_local_file(&vid)?
+            .ok_or_else(|| "Không tìm thấy thông tin file nhạc cục bộ.".to_string())?;
+        let p = PathBuf::from(&rec.file_path);
+        if !p.is_file() {
+            return Err(format!(
+                "File nhạc không còn tồn tại tại đường dẫn: {}",
+                rec.file_path
+            ));
+        }
+        let actual_size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(rec.file_size);
+        let local_url = state.stream_proxy.get_local_audio_url(&vid);
+        let song_opt = state.db.get_song(&vid).ok().flatten();
+        let title = song_opt.as_ref().map(|s| s.title.clone()).unwrap_or_default();
+        let author = song_opt
+            .as_ref()
+            .and_then(|s| s.artists.first())
+            .map(|a| a.name.clone())
+            .unwrap_or_default();
+        let dur_sec = song_opt.as_ref().map(|s| s.duration.max(0)).unwrap_or(0);
+        return Ok(PlaybackData {
+            audio_config: None,
+            video_details: Some(json!({
+                "videoId": vid,
+                "title": title,
+                "author": author,
+                "lengthSeconds": dur_sec.to_string(),
+            })),
+            playback_tracking: None,
+            format: json!({
+                "mimeType": rec.mime_type,
+                "bitrate": 320000,
+                "contentLength": actual_size,
+                "isLocal": true
+            }),
+            stream_url: local_url.clone(),
+            original_stream_url: local_url,
+            stream_expires_in_seconds: 86400,
+            stream_client: "LOCAL".to_string(),
+            stream_headers: std::collections::HashMap::new(),
+        });
+    }
     if soundcloud::is_soundcloud_id(&vid) {
         return soundcloud::resolve_playback_data(&state.http_client, &vid, &state.stream_proxy)
             .await;
@@ -297,6 +355,7 @@ pub async fn youtube_get_lyrics(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let artist_str = artist.as_deref().unwrap_or("");
 
     if let Some(trimmed) = trimmed_vid {
         if let Some(local_lrc) = state.downloader.read_local_lyrics(trimmed).await {
@@ -308,7 +367,9 @@ pub async fn youtube_get_lyrics(
             }));
         }
         if let Ok(Some(cached)) = state.db.get_cached_lyrics(trimmed) {
-            if !cached.lyrics.trim().is_empty() {
+            if !cached.lyrics.trim().is_empty()
+                && LyricsUtils::passes_language_guard(&title, artist_str, &cached.provider, &cached.lyrics)
+            {
                 let parsed = LyricsUtils::parse_lyrics(&cached.lyrics);
                 return Ok(Some(LyricsResult {
                     provider: cached.provider,
@@ -325,8 +386,9 @@ pub async fn youtube_get_lyrics(
 
     let fetched = LyricsHelper::get_lyrics(
         &state.http_client,
+        Some(&state.inner_tube),
         &title,
-        artist.as_deref().unwrap_or(""),
+        artist_str,
         duration,
         video_id.as_deref(),
     )
@@ -339,6 +401,68 @@ pub async fn youtube_get_lyrics(
     }
 
     Ok(fetched)
+}
+
+#[tauri::command]
+pub async fn youtube_get_lyrics_sources(
+    state: State<'_, AppState>,
+    title: String,
+    artist: Option<String>,
+    duration: Option<f64>,
+    video_id: Option<String>,
+    include_local: Option<bool>,
+) -> Result<Vec<LyricsResult>, String> {
+    let mut results = Vec::new();
+    let trimmed_vid = video_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if include_local.unwrap_or(true) {
+        if let Some(trimmed) = trimmed_vid {
+            if let Some(local_lrc) = state.downloader.read_local_lyrics(trimmed).await {
+                let parsed = LyricsUtils::parse_lyrics(&local_lrc);
+                if !parsed.lines.is_empty() {
+                    results.push(LyricsResult {
+                        provider: "Local (.lrc)".to_string(),
+                        lyrics: local_lrc,
+                        parsed,
+                    });
+                }
+            }
+        }
+    }
+
+    let online = LyricsHelper::get_all_lyrics_sources(
+        &state.http_client,
+        Some(&state.inner_tube),
+        &title,
+        artist.as_deref().unwrap_or(""),
+        duration,
+        trimmed_vid,
+    )
+    .await;
+    results.extend(online);
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn youtube_select_lyrics(
+    state: State<'_, AppState>,
+    video_id: String,
+    lyrics: String,
+    provider: String,
+) -> Result<bool, String> {
+    let trimmed = video_id.trim();
+    if trimmed.is_empty() || lyrics.trim().is_empty() {
+        return Ok(false);
+    }
+    state.db.cache_lyrics(trimmed, &lyrics, &provider)?;
+    let _ = state
+        .downloader
+        .save_local_lyrics_if_downloaded(trimmed, &lyrics)
+        .await;
+    Ok(true)
 }
 
 #[tauri::command]
@@ -623,6 +747,98 @@ pub fn spotify_cancel_import(state: State<'_, AppState>) -> Result<bool, String>
 }
 
 #[tauri::command]
+pub async fn universal_parse_link(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<ParsedImport, String> {
+    let trimmed = url.trim().to_string();
+    match universal_importer::detect_platform_from_url(&trimmed) {
+        Some("spotify") => spotify_parse_link(app, state, trimmed).await,
+        _ => {
+            universal_importer::parse_universal_link(
+                &state.http_client,
+                &state.inner_tube,
+                &trimmed,
+                None,
+                None,
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn universal_import_parsed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    parsed: ParsedImport,
+) -> Result<ImportResult, String> {
+    state
+        .importer
+        .import_from_parsed(&state.db, &state.inner_tube, parsed, |progress| {
+            let _ = app.emit("spotify:importProgress", &progress);
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn pick_local_audio_files(app: AppHandle) -> Result<Vec<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Vec<PathBuf>>();
+    app.dialog()
+        .file()
+        .set_title("Chọn các file nhạc trên máy / USB")
+        .add_filter("Audio Files", &["mp3", "m4a", "flac", "wav", "ogg", "opus", "aac"])
+        .pick_files(move |files_opt| {
+            let list = files_opt
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|fp| fp.into_path().ok())
+                .collect();
+            let _ = tx.send(list);
+        });
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    Ok(picked
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect())
+}
+
+#[tauri::command]
+pub async fn pick_local_audio_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<PathBuf>>();
+    app.dialog()
+        .file()
+        .set_title("Chọn thư mục chứa nhạc trên máy / USB")
+        .pick_folder(move |folder_opt| {
+            let p = folder_opt.and_then(|fp| fp.into_path().ok());
+            let _ = tx.send(p);
+        });
+    let picked = rx.await.map_err(|e| e.to_string())?;
+    Ok(picked.map(|p| p.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn import_local_audio_paths(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    paths: Vec<String>,
+    playlist_name: Option<String>,
+) -> Result<ImportResult, String> {
+    universal_importer::import_local_audio_paths(
+        &state.db,
+        &state.stream_proxy,
+        state.downloader.app_data_dir(),
+        paths,
+        playlist_name,
+        |progress| {
+            let _ = app.emit("spotify:importProgress", &progress);
+        },
+    )
+    .await
+}
+
+#[tauri::command]
 pub fn spotify_get_auto_sync(state: State<'_, AppState>) -> Result<AutoSyncSettings, String> {
     let enabled = state.db.get_setting("spotify_auto_sync")?.as_deref() == Some("true");
     let raw_pls = state
@@ -743,7 +959,7 @@ pub async fn download_track(
         .download_track(
             &app,
             &state.db,
-            &state.inner_tube,
+            Arc::clone(&state.inner_tube),
             &state.http_client,
             &state.stream_proxy,
             video_id,
@@ -906,4 +1122,336 @@ pub async fn import_user_data_backup(
         .map_err(|_| "File đã chọn không phải định dạng JSON hợp lệ.".to_string())?;
     let res = state.db.import_backup_json(&val)?;
     Ok(Some(res))
+}
+
+// ==================== PLAYLIST TRANSITIONS, REWRAP, PNG EXPORT & FLOATING LYRICS ====================
+
+#[tauri::command]
+pub async fn db_get_playlist_transitions(
+    state: State<'_, AppState>,
+    playlist_id: String,
+) -> Result<Vec<PlaylistTransition>, String> {
+    state.db.get_playlist_transitions(&playlist_id)
+}
+
+#[tauri::command]
+pub async fn db_upsert_playlist_transition(
+    state: State<'_, AppState>,
+    transition: PlaylistTransition,
+) -> Result<PlaylistTransition, String> {
+    state.db.upsert_playlist_transition(&transition)
+}
+
+#[tauri::command]
+pub async fn db_delete_playlist_transition(
+    state: State<'_, AppState>,
+    playlist_id: String,
+    from_track_id: String,
+    to_track_id: String,
+) -> Result<bool, String> {
+    state
+        .db
+        .delete_playlist_transition(&playlist_id, &from_track_id, &to_track_id)
+}
+
+#[tauri::command]
+pub async fn db_get_rewrap_stats(state: State<'_, AppState>) -> Result<RewrapStats, String> {
+    state.db.get_rewrap_stats()
+}
+
+#[tauri::command]
+pub async fn save_png_base64(
+    app: AppHandle,
+    default_file_name: String,
+    base64_png: String,
+) -> Result<Option<String>, String> {
+    let trimmed = base64_png.trim();
+    let pure_b64 = trimmed
+        .strip_prefix("data:image/png;base64,")
+        .unwrap_or(trimmed);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(pure_b64)
+        .map_err(|e| format!("Dữ liệu ảnh PNG không hợp lệ: {e}"))?;
+
+    let file_name = if default_file_name.trim().is_empty() {
+        "tay-music-rewrap.png".to_string()
+    } else {
+        default_file_name.trim().to_string()
+    };
+
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<PathBuf>>();
+    app.dialog()
+        .file()
+        .set_title("Lưu ảnh Tày Music Rewrap")
+        .set_file_name(&file_name)
+        .add_filter("PNG Image", &["png"])
+        .save_file(move |file_opt| {
+            let p = file_opt.and_then(|fp| fp.into_path().ok());
+            let _ = tx.send(p);
+        });
+
+    let Some(dest_path) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+
+    tokio::fs::write(&dest_path, &bytes)
+        .await
+        .map_err(|e| format!("Không thể lưu file ảnh: {e}"))?;
+
+    Ok(Some(dest_path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn get_floating_lyrics_state(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<FloatingLyricsWindowState, String> {
+    let visible = app
+        .get_webview_window("floating-lyrics")
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let locked = state.floating_lyrics_locked.load(Ordering::Relaxed);
+    Ok(FloatingLyricsWindowState { visible, locked })
+}
+
+fn floating_lyrics_data_dir(app: &AppHandle) -> PathBuf {
+    let base = app
+        .path()
+        .app_local_data_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .unwrap_or_else(|_| std::env::temp_dir().join("tay_music_floating_webview"));
+    let dir = base.join("floating-webview");
+    if !dir.exists() {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    dir
+}
+
+#[tauri::command]
+pub async fn toggle_floating_lyrics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    force_visible: Option<bool>,
+) -> Result<FloatingLyricsWindowState, String> {
+    if let Some(win) = app.get_webview_window("floating-lyrics") {
+        let currently_visible = win.is_visible().unwrap_or(false);
+        let next_visible = force_visible.unwrap_or(!currently_visible);
+
+        if next_visible {
+            let locked = state.floating_lyrics_locked.load(Ordering::Relaxed);
+            let _ = win.set_always_on_top(true);
+            let _ = win.set_ignore_cursor_events(locked);
+            let _ = win.show();
+            if !locked {
+                let _ = win.set_focus();
+            }
+            if let Ok(guard) = state.floating_lyrics_snapshot.lock() {
+                if let Some(ref snap) = *guard {
+                    let _ = app.emit_to("floating-lyrics", "floating-lyrics:state", snap);
+                }
+            }
+        } else {
+            state.floating_lyrics_locked.store(false, Ordering::Relaxed);
+            let _ = win.set_ignore_cursor_events(false);
+            let _ = win.hide();
+        }
+
+        let next_state = FloatingLyricsWindowState {
+            visible: next_visible,
+            locked: state.floating_lyrics_locked.load(Ordering::Relaxed),
+        };
+        let _ = app.emit("floating-lyrics:windowState", &next_state);
+        return Ok(next_state);
+    }
+
+    // Lazy creation only when explicitly requested visible
+    let next_visible = force_visible.unwrap_or(true);
+    if !next_visible {
+        state.floating_lyrics_locked.store(false, Ordering::Relaxed);
+        let next_state = FloatingLyricsWindowState {
+            visible: false,
+            locked: false,
+        };
+        let _ = app.emit("floating-lyrics:windowState", &next_state);
+        return Ok(next_state);
+    }
+
+    let locked = state.floating_lyrics_locked.load(Ordering::Relaxed);
+    let data_dir = floating_lyrics_data_dir(&app);
+
+    let win = tauri::WebviewWindowBuilder::new(
+        &app,
+        "floating-lyrics",
+        tauri::WebviewUrl::App("index.html?window=floating-lyrics".into()),
+    )
+    .title("Tày Music Lyrics")
+    .inner_size(700.0, 116.0)
+    .min_inner_size(360.0, 78.0)
+    .resizable(true)
+    .decorations(false)
+    .transparent(true)
+    .always_on_top(true)
+    .skip_taskbar(true)
+    .shadow(false)
+    .visible(true)
+    .data_directory(data_dir)
+    .build()
+    .map_err(|e| format!("Không thể khởi tạo cửa sổ Floating Lyrics: {e}"))?;
+
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_ignore_cursor_events(locked);
+    if let Ok(guard) = state.floating_lyrics_snapshot.lock() {
+        if let Some(ref snap) = *guard {
+            let _ = app.emit_to("floating-lyrics", "floating-lyrics:state", snap);
+        }
+    }
+
+    let next_state = FloatingLyricsWindowState {
+        visible: true,
+        locked,
+    };
+    let _ = app.emit("floating-lyrics:windowState", &next_state);
+    Ok(next_state)
+}
+
+#[tauri::command]
+pub async fn set_floating_lyrics_lock(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    locked: bool,
+) -> Result<FloatingLyricsWindowState, String> {
+    state.floating_lyrics_locked.store(locked, Ordering::Relaxed);
+    let mut visible = false;
+    if let Some(win) = app.get_webview_window("floating-lyrics") {
+        let _ = win.set_ignore_cursor_events(locked);
+        visible = win.is_visible().unwrap_or(false);
+    }
+    let next_state = FloatingLyricsWindowState { visible, locked };
+    let _ = app.emit("floating-lyrics:windowState", &next_state);
+    Ok(next_state)
+}
+
+#[tauri::command]
+pub async fn sync_floating_lyrics(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    payload: FloatingLyricsPayload,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.floating_lyrics_snapshot.lock() {
+        *guard = Some(payload.clone());
+    }
+    let _ = app.emit_to("floating-lyrics", "floating-lyrics:state", &payload);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_floating_lyrics_snapshot(
+    state: State<'_, AppState>,
+) -> Result<Option<FloatingLyricsPayload>, String> {
+    let guard = state
+        .floating_lyrics_snapshot
+        .lock()
+        .map_err(|e| e.to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+pub async fn floating_lyrics_control(app: AppHandle, action: String) -> Result<(), String> {
+    let _ = app.emit_to("main", "floating-lyrics:control", &action);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn analyze_track_audio(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    song_id: Option<String>,
+    file_path: Option<String>,
+) -> Result<AudioFileAnalysis, String> {
+    let target_path = if let Some(fp) = file_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        PathBuf::from(fp)
+    } else if let Some(sid) = song_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        state
+            .downloader
+            .resolve_audio_path_for_id(&sid)
+            .await
+            .ok_or_else(|| {
+                "Bài hát chưa được tải xuống ổ cứng. Hãy tải Offline hoặc chọn trực tiếp một file âm thanh trên máy để phân tích."
+                    .to_string()
+            })?
+    } else {
+        return Err("Thiếu thông tin bài hát hoặc đường dẫn file để phân tích.".to_string());
+    };
+
+    let ffmpeg_path = state
+        .downloader
+        .ensure_ffmpeg_binary(&state.http_client, &app)
+        .await?;
+
+    tokio::task::spawn_blocking(move || crate::audio_analyzer::analyze_audio_file(&target_path, &ffmpeg_path))
+        .await
+        .map_err(|e| format!("Lỗi tác vụ phân tích âm thanh: {e}"))?
+}
+
+#[tauri::command]
+pub async fn pick_and_analyze_audio_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AudioFileAnalysis>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<PathBuf>>();
+    app.dialog()
+        .file()
+        .set_title("Chọn file âm thanh để phân tích phổ tần")
+        .add_filter(
+            "Audio Files",
+            &["mp3", "flac", "wav", "m4a", "aac", "ogg", "opus", "wma", "aiff", "alac"],
+        )
+        .pick_file(move |file_opt| {
+            let p = file_opt.and_then(|fp| fp.into_path().ok());
+            let _ = tx.send(p);
+        });
+
+    let Some(picked_path) = rx.await.map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+
+    let ffmpeg_path = state
+        .downloader
+        .ensure_ffmpeg_binary(&state.http_client, &app)
+        .await?;
+
+    let analysis =
+        tokio::task::spawn_blocking(move || crate::audio_analyzer::analyze_audio_file(&picked_path, &ffmpeg_path))
+            .await
+            .map_err(|e| format!("Lỗi tác vụ phân tích âm thanh: {e}"))??;
+
+    Ok(Some(analysis))
+}
+
+#[tauri::command]
+pub async fn open_windows_sound_mixer(app: AppHandle) -> Result<(), String> {
+    if app
+        .opener()
+        .open_url("ms-settings:apps-volume", None::<&str>)
+        .is_ok()
+    {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:apps-volume"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Không thể mở Windows Sound Mixer: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Tính năng mở cài đặt âm thanh hệ thống chỉ hỗ trợ trên Windows.".to_string())
+    }
 }

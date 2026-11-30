@@ -1,9 +1,10 @@
 // src/renderer/components/LyricsView.tsx
 
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from "react";
-import { X, Mic2, Disc } from "lucide-react";
+import { X, Mic2, Disc, ChevronDown, Check, Loader2, Search } from "lucide-react";
 import { usePlayer } from "../context/PlayerContext.tsx";
 import type { LyricsData, LyricsLine, Song } from "../types.ts";
+import { getLyricsFontFamilyCss } from "../utils/lyricsTypography.ts";
 
 const DEFAULT_LYRIC_LOOKAHEAD_SEC = 1.0;
 const LYRIC_OFFSET_STEP_SEC = 0.5;
@@ -115,24 +116,39 @@ interface LyricLineRowProps {
   status: "past" | "active" | "future";
   variant: "drawer" | "fullscreen";
   showCaret: boolean;
+  fontFamilyCss: string;
+  activeFontSizePx: number;
+  inactiveFontSizePx: number;
+  inactiveOpacity: number;
+  activeGlow: boolean;
+  accentRgb: [number, number, number];
   activeLineRef?: React.RefObject<HTMLButtonElement | null>;
   activeTextRef?: React.RefObject<HTMLSpanElement | null>;
   onLineClick: (timeMs: number) => void;
 }
 
 const LyricLineRow = React.memo<LyricLineRowProps>(
-  ({ line, status, variant, showCaret, activeLineRef, activeTextRef, onLineClick }) => {
-    const activeTextSize =
-      variant === "fullscreen"
-        ? "text-2xl lg:text-3xl xl:text-[34px] font-bold leading-[1.32]"
-        : "text-[18px] sm:text-[20px] font-bold leading-[1.4]";
-
-    const inactiveTextSize =
-      variant === "fullscreen"
-        ? "text-xl lg:text-2xl xl:text-[28px] font-bold leading-[1.35]"
-        : "text-[16px] sm:text-[17px] font-semibold leading-[1.45]";
-
+  ({
+    line,
+    status,
+    variant,
+    showCaret,
+    fontFamilyCss,
+    activeFontSizePx,
+    inactiveFontSizePx,
+    inactiveOpacity,
+    activeGlow,
+    accentRgb,
+    activeLineRef,
+    activeTextRef,
+    onLineClick,
+  }) => {
     if (status === "active") {
+      const [r, g, b] = accentRgb;
+      const textShadow = activeGlow
+        ? `0 0 22px rgba(${r}, ${g}, ${b}, 0.62), 0 0 8px rgba(255, 255, 255, 0.24)`
+        : undefined;
+
       return (
         <button
           type="button"
@@ -144,7 +160,15 @@ const LyricLineRow = React.memo<LyricLineRowProps>(
           }`}
           title="Nhấp để phát lại câu này"
         >
-          <div className={`relative text-white tracking-tight ${activeTextSize}`}>
+          <div
+            style={{
+              fontFamily: fontFamilyCss,
+              fontSize: `${activeFontSizePx}px`,
+              lineHeight: variant === "fullscreen" ? 1.32 : 1.4,
+              textShadow,
+            }}
+            className="relative text-white font-bold tracking-tight"
+          >
             {/* Invisible spacer reserves exact final wrapped height so zero layout reflow occurs while typing */}
             <p className="invisible pointer-events-none select-none" aria-hidden="true">
               <span>{line.text || "\u00A0"}</span>
@@ -164,13 +188,15 @@ const LyricLineRow = React.memo<LyricLineRowProps>(
       <button
         type="button"
         onClick={() => onLineClick(line.time)}
-        style={{ transform: "translate3d(0, 0, 0)" }}
-        className={`w-full text-left block rounded-xl transition-all duration-150 cursor-pointer tracking-tight ${
+        style={{
+          transform: "translate3d(0, 0, 0)",
+          fontFamily: fontFamilyCss,
+          fontSize: `${inactiveFontSizePx}px`,
+          lineHeight: variant === "fullscreen" ? 1.35 : 1.45,
+          opacity: inactiveOpacity,
+        }}
+        className={`w-full text-left block rounded-xl transition-all duration-150 cursor-pointer tracking-tight font-semibold text-white hover:!opacity-85 ${
           variant === "fullscreen" ? "py-1.5 px-3" : "py-1 px-2"
-        } ${inactiveTextSize} ${
-          status === "past"
-            ? "text-white/30 hover:text-white/75"
-            : "text-white/35 hover:text-white/80"
         }`}
         title="Nhấp để tua đến câu hát này"
       >
@@ -194,9 +220,89 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
     lyricsData,
     seek,
     setIsLyricsOpen,
+    selectLyrics,
     isPlaying,
     settings,
+    accentColor,
   } = usePlayer();
+
+  const fontFamilyCss = useMemo(
+    () => getLyricsFontFamilyCss(settings.lyricsFontFamily),
+    [settings.lyricsFontFamily]
+  );
+  const activeFontSizePx =
+    variant === "fullscreen"
+      ? Math.round(settings.lyricsFontSize * 1.45)
+      : settings.lyricsFontSize;
+  const inactiveFontSizePx =
+    variant === "fullscreen"
+      ? Math.round(settings.lyricsFontSize * 1.18)
+      : Math.max(14, settings.lyricsFontSize - 2);
+
+  const [sourceMenuOpen, setSourceMenuOpen] = useState(false);
+  const [sourceList, setSourceList] = useState<LyricsData[]>([]);
+  const [loadingSources, setLoadingSources] = useState(false);
+  const [manualTitle, setManualTitle] = useState("");
+  const [manualArtist, setManualArtist] = useState("");
+  const sourcePopoverRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setSourceMenuOpen(false);
+    setSourceList([]);
+    setManualTitle(currentSong?.title || "");
+    setManualArtist(currentSong?.artists?.map((a) => a.name).join(", ") || "");
+  }, [currentSong?.id]);
+
+  useEffect(() => {
+    if (!sourceMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (sourcePopoverRef.current && !sourcePopoverRef.current.contains(e.target as Node)) {
+        setSourceMenuOpen(false);
+      }
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [sourceMenuOpen]);
+
+  const loadLyricsSources = useCallback(
+    async (customTitle?: string, customArtist?: string, includeLocal = true) => {
+      if (!currentSong || !window.mochyApi?.getLyricsSources) return;
+      const vid = (currentSong.videoId || currentSong.id || "").trim();
+      const t = (customTitle ?? currentSong.title ?? "").trim();
+      if (!t) return;
+      const a = (customArtist ?? currentSong.artists?.map((x) => x.name).join(", ") ?? "").trim();
+
+      setLoadingSources(true);
+      try {
+        const list = await window.mochyApi.getLyricsSources(
+          t,
+          a || undefined,
+          currentSong.duration ?? undefined,
+          vid || undefined,
+          includeLocal
+        );
+        setSourceList(list || []);
+      } catch (err) {
+        console.warn("[LyricsView] Failed to fetch lyric sources:", err);
+      } finally {
+        setLoadingSources(false);
+      }
+    },
+    [currentSong]
+  );
+
+  const handleToggleSourceMenu = () => {
+    const nextOpen = !sourceMenuOpen;
+    setSourceMenuOpen(nextOpen);
+    if (nextOpen && sourceList.length === 0 && !loadingSources) {
+      void loadLyricsSources();
+    }
+  };
+
+  const handleManualLyricsSearch = (e: React.FormEvent) => {
+    e.preventDefault();
+    void loadLyricsSources(manualTitle, manualArtist, false);
+  };
 
   const isLyricFrameOpen = true;
   const typewriterEnabledRef = useRef<boolean>(settings.typewriterLyrics);
@@ -779,11 +885,105 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
             </div>
           )}
 
-          {lyricsData?.provider && (
-            <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-white/[0.07] text-white/60 border border-white/[0.08] whitespace-nowrap">
-              {lyricsData.provider}
-            </span>
-          )}
+          <div className="relative" ref={sourcePopoverRef}>
+            <button
+              type="button"
+              onClick={handleToggleSourceMenu}
+              aria-expanded={sourceMenuOpen}
+              title="Đổi nguồn lời bài hát hoặc tìm thủ công"
+              className="text-[10.5px] font-medium px-2.5 py-1 rounded-full bg-white/[0.08] hover:bg-white/[0.15] text-white/80 hover:text-white border border-white/[0.10] whitespace-nowrap flex items-center gap-1 transition-colors cursor-pointer"
+            >
+              <span>{lyricsData?.provider || "Nguồn lời"}</span>
+              <ChevronDown
+                className={`w-3 h-3 transition-transform ${sourceMenuOpen ? "rotate-180" : ""}`}
+              />
+            </button>
+
+            {sourceMenuOpen && (
+              <div className="absolute right-0 mt-2 w-80 max-w-[88vw] rounded-2xl bg-[#141720]/95 backdrop-blur-2xl border border-white/[0.14] shadow-[0_20px_60px_rgba(0,0,0,0.75)] p-3.5 space-y-3 z-50 text-left">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-white">Chọn nguồn lời bài hát</span>
+                  {loadingSources && (
+                    <span className="flex items-center gap-1 text-[11px] text-emerald-300">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      <span>Đang tìm...</span>
+                    </span>
+                  )}
+                </div>
+
+                <div className="max-h-48 overflow-y-auto space-y-1 pr-0.5">
+                  {sourceList.length === 0 && !loadingSources ? (
+                    <p className="text-[11.5px] text-white/50 py-2 text-center">
+                      Không tìm thấy lời từ các nguồn cho truy vấn này.
+                    </p>
+                  ) : (
+                    sourceList.map((item, idx) => {
+                      const isCurrent =
+                        lyricsData?.provider === item.provider &&
+                        lyricsData?.lyrics === item.lyrics;
+                      return (
+                        <button
+                          type="button"
+                          key={`${item.provider}-${idx}`}
+                          onClick={() => {
+                            void selectLyrics(item);
+                            setSourceMenuOpen(false);
+                          }}
+                          className={`w-full px-2.5 py-2 rounded-xl border text-left flex items-center justify-between gap-2 transition-colors cursor-pointer ${
+                            isCurrent
+                              ? "bg-emerald-500/15 border-emerald-400/40 text-white"
+                              : "bg-white/[0.04] hover:bg-white/[0.10] border-white/[0.06] text-white/85"
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold truncate">{item.provider}</div>
+                            <div className="text-[10.5px] text-white/55">
+                              {item.parsed?.isSynced ? "Đồng bộ thời gian thực" : "Lời tĩnh"} •{" "}
+                              {item.parsed?.lines?.length || 0} dòng
+                            </div>
+                          </div>
+                          {isCurrent && <Check className="w-3.5 h-3.5 text-emerald-300 shrink-0" />}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+
+                <form
+                  onSubmit={handleManualLyricsSearch}
+                  className="pt-2.5 border-t border-white/[0.08] space-y-2"
+                >
+                  <label className="block text-[11px] font-semibold text-white/75">
+                    Tìm lời thủ công
+                  </label>
+                  <input
+                    type="text"
+                    value={manualTitle}
+                    onChange={(e) => setManualTitle(e.target.value)}
+                    placeholder="Tên bài hát..."
+                    className="w-full h-8 px-2.5 rounded-lg bg-white/[0.07] border border-white/[0.10] text-xs text-white placeholder-white/40 focus:outline-none focus:border-white/30"
+                  />
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={manualArtist}
+                      onChange={(e) => setManualArtist(e.target.value)}
+                      placeholder="Ca sĩ (tùy chọn)..."
+                      className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-white/[0.07] border border-white/[0.10] text-xs text-white placeholder-white/40 focus:outline-none focus:border-white/30"
+                    />
+                    <button
+                      type="submit"
+                      disabled={loadingSources || !manualTitle.trim()}
+                      className="h-8 px-3 rounded-lg bg-white text-[#0f172a] hover:bg-white/90 text-[11px] font-semibold flex items-center gap-1 shrink-0 disabled:opacity-50 cursor-pointer"
+                    >
+                      <Search className="w-3 h-3" />
+                      <span>Tìm lại</span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+          </div>
 
           {onClose && (
             <button
@@ -834,6 +1034,12 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
                   status={status}
                   variant={variant}
                   showCaret={settings.typewriterLyrics}
+                  fontFamilyCss={fontFamilyCss}
+                  activeFontSizePx={activeFontSizePx}
+                  inactiveFontSizePx={inactiveFontSizePx}
+                  inactiveOpacity={settings.lyricsInactiveOpacity}
+                  activeGlow={settings.lyricsActiveGlow}
+                  accentRgb={accentColor.rgb}
                   activeLineRef={status === "active" ? activeLineRef : undefined}
                   activeTextRef={status === "active" ? activeTextRef : undefined}
                   onLineClick={handleLineClick}
@@ -843,7 +1049,13 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
           ) : lyricsData?.lyrics ? (
             /* STATIC LYRICS TYPEWRITER FALLBACK (Zero setState per char) */
             <div className="py-4 px-4 rounded-2xl bg-white/[0.05] border border-white/[0.08] space-y-2">
-              <div className="relative text-white/90 text-sm sm:text-base leading-relaxed whitespace-pre-wrap">
+              <div
+                style={{
+                  fontFamily: fontFamilyCss,
+                  fontSize: `${Math.max(14, settings.lyricsFontSize - 2)}px`,
+                }}
+                className="relative text-white/90 leading-relaxed whitespace-pre-wrap"
+              >
                 <p className="invisible pointer-events-none select-none" aria-hidden="true">
                   <span>{lyricsData.lyrics}</span>
                   {settings.typewriterLyrics && <span className="blinking-block-cursor" />}
@@ -862,8 +1074,15 @@ export const LyricsView: React.FC<LyricsViewProps> = ({
                 {lyricsData ? "Chưa tìm thấy lời bài hát" : "Đang tìm lời bài hát..."}
               </p>
               <p className="text-xs text-white/45 mt-1">
-                Tự động đồng bộ từ LrcLib, KuGou và NetEase
+                Tự động đồng bộ từ LrcLib, YouTube Captions, YT Music và SimpMusic
               </p>
+              <button
+                type="button"
+                onClick={handleToggleSourceMenu}
+                className="mt-4 px-3.5 py-1.5 rounded-full bg-white/[0.09] hover:bg-white/[0.16] border border-white/[0.12] text-xs font-semibold text-white/85 cursor-pointer transition-colors"
+              >
+                Tìm lời thủ công
+              </button>
             </div>
           )}
         </div>

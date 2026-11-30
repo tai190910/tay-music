@@ -1,12 +1,15 @@
 use crate::cipher::{CipherDeobfuscator, PlayerJsFetcher};
 use crate::db::now_ms;
-use crate::models::{Album, Artist, PlaybackData, PlaylistPageResult, SearchResult, SongItem};
+use crate::models::{
+    Album, Artist, ImportedTrack, MultiSearchResponse, OnlinePlaylistDetail, OnlinePlaylistItem,
+    ParsedImport, PlaybackData, PlaylistPageResult, SearchResult, SongItem,
+};
 use crate::proxy::with_rn_param;
 use regex::Regex;
 use reqwest::Client;
 use serde_json::{json, Value};
 use sha1::{Digest, Sha1};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore};
@@ -1049,6 +1052,27 @@ impl InnerTube {
             .await
     }
 
+    pub async fn next(&self, yt_client: &YouTubeClient, video_id: &str) -> Result<Value, String> {
+        let visitor = self.get_visitor_data_for_client(yt_client).await;
+        let has_login = self.has_cookie().await && yt_client.login_supported;
+        let dsid = if has_login {
+            self.data_sync_id.read().await.clone()
+        } else {
+            None
+        };
+        let url = format!("{}/youtubei/v1/next", yt_client.api_origin);
+        let headers = self
+            .build_headers(yt_client, has_login, visitor.as_deref())
+            .await;
+        let body = json!({
+            "context": yt_client.to_context(visitor.as_deref(), dsid.as_deref()),
+            "videoId": video_id,
+            "isAudioOnly": true
+        });
+        self.send_innertube_post(&url, headers, &body, "YouTube next")
+            .await
+    }
+
     pub async fn player(
         &self,
         yt_client: &YouTubeClient,
@@ -1102,6 +1126,29 @@ impl InnerTube {
 pub struct YouTube;
 
 impl YouTube {
+    pub const FILTER_SONG: &'static str = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D";
+    pub const FILTER_VIDEO: &'static str = "EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D";
+    #[allow(dead_code)]
+    pub const FILTER_ALBUM: &'static str = "EgWKAQIYAWoKEAkQChAFEAMQBA%3D%3D";
+    #[allow(dead_code)]
+    pub const FILTER_ARTIST: &'static str = "EgWKAQIgAWoKEAkQChAFEAMQBA%3D%3D";
+    pub const FILTER_FEATURED_PLAYLIST: &'static str = "EgeKAQQoADgBagwQDhAKEAMQBRAJEAQ%3D";
+    pub const FILTER_COMMUNITY_PLAYLIST: &'static str = "EgeKAQQoAEABagoQAxAEEAoQCRAF";
+
+    pub fn format_duration_sec(sec: i64) -> String {
+        if sec <= 0 {
+            return "0:00".to_string();
+        }
+        let h = sec / 3600;
+        let m = (sec % 3600) / 60;
+        let s = sec % 60;
+        if h > 0 {
+            format!("{h}:{m:02}:{s:02}")
+        } else {
+            format!("{m}:{s:02}")
+        }
+    }
+
     fn parse_duration(time_str: Option<&str>) -> Option<i64> {
         let s = time_str?.trim();
         let parts: Vec<i64> = s.split(':').filter_map(|p| p.parse::<i64>().ok()).collect();
@@ -1151,7 +1198,57 @@ impl YouTube {
             .unwrap_or_default()
     }
 
+    fn join_group_text(group: &[Value]) -> String {
+        group
+            .iter()
+            .filter_map(|r| r.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("")
+            .trim()
+            .to_string()
+    }
+
+    fn is_media_type_label(text: &str) -> bool {
+        let lower = text.trim().to_lowercase();
+        matches!(
+            lower.as_str(),
+            "song"
+                | "video"
+                | "playlist"
+                | "community playlist"
+                | "featured playlist"
+                | "album"
+                | "artist"
+                | "episode"
+                | "podcast"
+                | "bài hát"
+                | "danh sách phát"
+                | "nghệ sĩ"
+        )
+    }
+
+    fn looks_like_count_or_views(text: &str) -> bool {
+        let lower = text.trim().to_lowercase();
+        lower.ends_with("songs")
+            || lower.ends_with("song")
+            || lower.ends_with("tracks")
+            || lower.ends_with("track")
+            || lower.contains("bài hát")
+            || lower.contains("bài")
+            || lower.ends_with("views")
+            || lower.ends_with("view")
+            || lower.contains("lượt xem")
+            || lower.contains("lượt phát")
+    }
+
     pub fn parse_responsive_list_item(renderer: &Value) -> Option<Value> {
+        Self::parse_responsive_list_item_with_fallback(renderer, None)
+    }
+
+    pub fn parse_responsive_list_item_with_fallback(
+        renderer: &Value,
+        fallback_artist: Option<&Artist>,
+    ) -> Option<Value> {
         if renderer.is_null() {
             return None;
         }
@@ -1160,7 +1257,16 @@ impl YouTube {
             .first()?
             .pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs")?
             .as_array()?;
-        let title = first_col_runs.first()?.get("text")?.as_str()?.to_string();
+        let title = first_col_runs
+            .iter()
+            .filter_map(|r| r.get("text").and_then(|v| v.as_str()))
+            .collect::<Vec<_>>()
+            .join("")
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            return None;
+        }
 
         let nav_endpoint = renderer.pointer("/navigationEndpoint/browseEndpoint");
         let browse_id = nav_endpoint
@@ -1231,6 +1337,7 @@ impl YouTube {
         if page_type == Some("MUSIC_PAGE_TYPE_ARTIST") {
             if let Some(bid) = browse_id {
                 return Some(json!({
+                    "kind": "artist",
                     "id": bid,
                     "title": title,
                     "thumbnail": thumbnail_url,
@@ -1273,6 +1380,7 @@ impl YouTube {
                     .unwrap_or(bid);
 
                 return Some(json!({
+                    "kind": "album",
                     "id": bid,
                     "browseId": bid,
                     "playlistId": playlist_id,
@@ -1286,26 +1394,65 @@ impl YouTube {
             }
         }
 
-        if page_type == Some("MUSIC_PAGE_TYPE_PLAYLIST") {
+        let is_playlist_item = page_type == Some("MUSIC_PAGE_TYPE_PLAYLIST")
+            || (video_id.is_none()
+                && browse_id
+                    .map(|b| b.starts_with("VL") || b.starts_with("PL") || b.starts_with("RDCLAK"))
+                    .unwrap_or(false));
+
+        if is_playlist_item {
             if let Some(bid) = browse_id {
-                let clean_id = bid.strip_prefix("VL").unwrap_or(bid);
-                let author_text = run_groups
+                let clean_id = bid.strip_prefix("VL").unwrap_or(bid).trim().to_string();
+                let full_browse_id = if bid.starts_with("VL") {
+                    bid.to_string()
+                } else {
+                    format!("VL{clean_id}")
+                };
+
+                let start_idx = run_groups
                     .first()
-                    .and_then(|g| g.first())
-                    .and_then(|r| r.get("text"))
-                    .and_then(|v| v.as_str());
-                let song_count_text = run_groups
-                    .get(1)
-                    .and_then(|g| g.first())
-                    .and_then(|r| r.get("text"))
-                    .and_then(|v| v.as_str());
+                    .map(|g| Self::join_group_text(g))
+                    .map(|t| Self::is_media_type_label(&t))
+                    .unwrap_or(false) as usize;
+                let rem = &run_groups[start_idx..];
+
+                let (author_text, song_count_text) = match rem.len() {
+                    0 => (None, None),
+                    1 => {
+                        let single = Self::join_group_text(&rem[0]);
+                        if single.is_empty() {
+                            (None, None)
+                        } else if Self::looks_like_count_or_views(&single) {
+                            (None, Some(single))
+                        } else {
+                            (Some(single), None)
+                        }
+                    }
+                    _ => {
+                        let first = Self::join_group_text(&rem[0]);
+                        let last = Self::join_group_text(rem.last().unwrap());
+                        let hide_last = last.is_empty() || last == first;
+                        (
+                            if first.is_empty() { None } else { Some(first) },
+                            if hide_last { None } else { Some(last) },
+                        )
+                    }
+                };
+
+                let thumb_opt = if thumbnail_url.is_empty() {
+                    None
+                } else {
+                    Some(thumbnail_url)
+                };
 
                 return Some(json!({
+                    "kind": "playlist",
                     "id": clean_id,
+                    "browseId": full_browse_id,
                     "title": title,
-                    "author": author_text.map(|a| json!({ "name": a, "id": null })),
+                    "author": author_text,
                     "songCountText": song_count_text,
-                    "thumbnail": thumbnail_url,
+                    "thumbnail": thumb_opt,
                     "explicit": false,
                     "shareLink": format!("https://music.youtube.com/playlist?list={clean_id}")
                 }));
@@ -1313,13 +1460,46 @@ impl YouTube {
         }
 
         if let Some(vid) = video_id {
-            let artists: Vec<Artist> = run_groups
+            let mvt = renderer
+                .pointer("/overlay/musicItemThumbnailOverlayRenderer/content/musicPlayButtonRenderer/playNavigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                .or_else(|| {
+                    first_col_runs
+                        .first()
+                        .and_then(|r| r.pointer("/navigationEndpoint/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType"))
+                })
+                .or_else(|| renderer.get("musicVideoType"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let is_video_song = mvt
+                .as_deref()
+                .map(|t| t != "MUSIC_VIDEO_TYPE_ATV")
+                .unwrap_or(false);
+
+            let start_idx = run_groups
                 .first()
+                .map(|g| Self::join_group_text(g))
+                .map(|t| Self::is_media_type_label(&t))
+                .unwrap_or(false) as usize;
+            let rem_groups = &run_groups[start_idx..];
+
+            let mut artists: Vec<Artist> = rem_groups
+                .iter()
+                .find(|g| {
+                    let txt = Self::join_group_text(g);
+                    !txt.is_empty()
+                        && Self::parse_duration(Some(&txt)).is_none()
+                        && !Self::looks_like_count_or_views(&txt)
+                })
                 .map(|g| {
                     g.iter()
                         .filter_map(|r| {
-                            let name = r.get("text")?.as_str()?;
-                            if name.is_empty() || name.contains(':') {
+                            let name = r.get("text")?.as_str()?.trim();
+                            if name.is_empty()
+                                || name == "&"
+                                || name == ","
+                                || Self::parse_duration(Some(name)).is_some()
+                            {
                                 return None;
                             }
                             Some(Artist {
@@ -1334,8 +1514,16 @@ impl YouTube {
                 })
                 .unwrap_or_default();
 
-            let album = run_groups.get(1).and_then(|g| {
-                g.iter().find_map(|r| {
+            if artists.is_empty() {
+                if let Some(fb) = fallback_artist {
+                    artists.push(fb.clone());
+                }
+            }
+
+            let album = flex_columns
+                .get(2)
+                .and_then(|c| c.pointer("/musicResponsiveListItemFlexColumnRenderer/text/runs/0"))
+                .and_then(|r| {
                     let aid = r
                         .pointer("/navigationEndpoint/browseEndpoint/browseId")
                         .and_then(|v| v.as_str())?;
@@ -1345,29 +1533,47 @@ impl YouTube {
                         id: Some(aid.to_string()),
                     })
                 })
-            });
-
-            let duration_text = run_groups
-                .last()
-                .and_then(|g| g.first())
-                .and_then(|r| r.get("text"))
-                .and_then(|v| v.as_str())
                 .or_else(|| {
-                    renderer
-                        .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
-                        .and_then(|v| v.as_str())
-                })
-                .map(|s| s.to_string());
-            let duration = Self::parse_duration(duration_text.as_deref());
+                    rem_groups.get(1).and_then(|g| {
+                        g.iter().find_map(|r| {
+                            let aid = r
+                                .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                                .and_then(|v| v.as_str())?;
+                            let name = r.get("text").and_then(|v| v.as_str())?;
+                            Some(Album {
+                                name: name.to_string(),
+                                id: Some(aid.to_string()),
+                            })
+                        })
+                    })
+                });
 
-            let mvt = renderer
-                .get("musicVideoType")
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string());
-            let is_video_song = mvt
-                .as_deref()
-                .map(|t| t != "MUSIC_VIDEO_TYPE_ATV")
-                .unwrap_or(false);
+            let mut duration: Option<i64> = None;
+            let mut duration_text: Option<String> = None;
+            for g in run_groups.iter().rev() {
+                let candidate = Self::join_group_text(g);
+                if let Some(d) = Self::parse_duration(Some(&candidate)) {
+                    duration = Some(d);
+                    duration_text = Some(candidate);
+                    break;
+                }
+            }
+            if duration.is_none() {
+                if let Some(fc_txt) = renderer
+                    .pointer("/fixedColumns/0/musicResponsiveListItemFixedColumnRenderer/text/runs/0/text")
+                    .and_then(|v| v.as_str())
+                {
+                    if let Some(d) = Self::parse_duration(Some(fc_txt)) {
+                        duration = Some(d);
+                        duration_text = Some(fc_txt.trim().to_string());
+                    }
+                }
+            }
+            if duration_text.is_none() {
+                if let Some(d) = duration {
+                    duration_text = Some(Self::format_duration_sec(d));
+                }
+            }
 
             let thumbnail = if vid.len() == 11 {
                 Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"))
@@ -1394,6 +1600,201 @@ impl YouTube {
                 source: Some(if is_video_song { "yt_video" } else { "ytm_song" }.to_string()),
             };
             return serde_json::to_value(song).ok();
+        }
+
+        None
+    }
+
+    fn parse_card_shelf_artist(card: &Value) -> Option<Artist> {
+        let browse_ep = card.pointer("/onTap/browseEndpoint")?;
+        let pt = browse_ep
+            .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+            .and_then(|v| v.as_str());
+        if pt != Some("MUSIC_PAGE_TYPE_ARTIST") {
+            return None;
+        }
+        let bid = browse_ep.get("browseId").and_then(|v| v.as_str())?;
+        let name = card
+            .pointer("/title/runs/0/text")
+            .and_then(|v| v.as_str())?
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            return None;
+        }
+        Some(Artist {
+            name,
+            id: Some(bid.to_string()),
+        })
+    }
+
+    pub fn parse_card_shelf_top_item(card: &Value) -> Option<Value> {
+        if card.is_null() {
+            return None;
+        }
+        let title = card
+            .pointer("/title/runs")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|r| r.get("text").and_then(|t| t.as_str()))
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let thumbnail_url = Self::extract_thumbnail_url(
+            card.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                .and_then(|v| v.as_array()),
+        );
+
+        let sub_runs = card
+            .pointer("/subtitle/runs")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut sub_groups: Vec<Vec<Value>> = Vec::new();
+        let mut cur: Vec<Value> = Vec::new();
+        for r in sub_runs {
+            let txt = r.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            if txt == " • " || txt.contains('•') {
+                if !cur.is_empty() {
+                    sub_groups.push(cur);
+                    cur = Vec::new();
+                }
+            } else {
+                cur.push(r);
+            }
+        }
+        if !cur.is_empty() {
+            sub_groups.push(cur);
+        }
+
+        if let Some(vid) = card
+            .pointer("/onTap/watchEndpoint/videoId")
+            .and_then(|v| v.as_str())
+        {
+            if title.is_empty() {
+                return None;
+            }
+            let mvt = card
+                .pointer("/onTap/watchEndpoint/watchEndpointMusicSupportedConfigs/watchEndpointMusicConfig/musicVideoType")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let is_video_song = mvt
+                .as_deref()
+                .map(|t| t != "MUSIC_VIDEO_TYPE_ATV")
+                .unwrap_or(false);
+
+            let start_idx = sub_groups
+                .first()
+                .map(|g| Self::join_group_text(g))
+                .map(|t| Self::is_media_type_label(&t))
+                .unwrap_or(false) as usize;
+            let rem = &sub_groups[start_idx..];
+
+            let artists: Vec<Artist> = rem
+                .iter()
+                .find(|g| {
+                    let txt = Self::join_group_text(g);
+                    !txt.is_empty()
+                        && Self::parse_duration(Some(&txt)).is_none()
+                        && !Self::looks_like_count_or_views(&txt)
+                })
+                .map(|g| {
+                    g.iter()
+                        .filter_map(|r| {
+                            let name = r.get("text")?.as_str()?.trim();
+                            if name.is_empty() || name == "&" || name == "," {
+                                return None;
+                            }
+                            Some(Artist {
+                                name: name.to_string(),
+                                id: r
+                                    .pointer("/navigationEndpoint/browseEndpoint/browseId")
+                                    .and_then(|v| v.as_str())
+                                    .map(|s| s.to_string()),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let mut duration = None;
+            let mut duration_text = None;
+            for g in sub_groups.iter().rev() {
+                let t = Self::join_group_text(g);
+                if let Some(d) = Self::parse_duration(Some(&t)) {
+                    duration = Some(d);
+                    duration_text = Some(t);
+                    break;
+                }
+            }
+
+            let thumbnail = if vid.len() == 11 {
+                Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg"))
+            } else if !thumbnail_url.is_empty() {
+                Some(thumbnail_url)
+            } else {
+                None
+            };
+
+            let song = SongItem {
+                id: vid.to_string(),
+                video_id: vid.to_string(),
+                title,
+                artists,
+                album: None,
+                duration,
+                duration_text,
+                music_video_type: mvt,
+                is_video_song,
+                thumbnail,
+                explicit: false,
+                share_link: format!("https://music.youtube.com/watch?v={vid}"),
+                author: None,
+                source: Some(if is_video_song { "yt_video" } else { "ytm_song" }.to_string()),
+            };
+            return serde_json::to_value(song).ok();
+        }
+
+        let browse_ep = card.pointer("/onTap/browseEndpoint")?;
+        let bid = browse_ep.get("browseId").and_then(|v| v.as_str())?;
+        let pt = browse_ep
+            .pointer("/browseEndpointContextSupportedConfigs/browseEndpointContextMusicConfig/pageType")
+            .and_then(|v| v.as_str());
+        if pt == Some("MUSIC_PAGE_TYPE_PLAYLIST") || bid.starts_with("VL") || bid.starts_with("PL") {
+            let clean_id = bid.strip_prefix("VL").unwrap_or(bid).trim().to_string();
+            let header_title = card
+                .pointer("/header/musicCardShelfHeaderBasicRenderer/title/runs/0/text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or(title);
+            if header_title.is_empty() {
+                return None;
+            }
+            let author = sub_groups
+                .first()
+                .map(|g| Self::join_group_text(g))
+                .filter(|s| !s.is_empty());
+            let song_count_text = sub_groups
+                .get(1)
+                .map(|g| Self::join_group_text(g))
+                .filter(|s| !s.is_empty());
+            return Some(json!({
+                "kind": "playlist",
+                "id": clean_id,
+                "browseId": if bid.starts_with("VL") { bid.to_string() } else { format!("VL{clean_id}") },
+                "title": header_title,
+                "author": author,
+                "songCountText": song_count_text,
+                "thumbnail": if thumbnail_url.is_empty() { Value::Null } else { json!(thumbnail_url) },
+                "shareLink": format!("https://music.youtube.com/playlist?list={clean_id}")
+            }));
         }
 
         None
@@ -1456,12 +1857,7 @@ impl YouTube {
     }
 
     pub async fn search_songs(inner: &InnerTube, query: &str) -> Result<Vec<SongItem>, String> {
-        let result = Self::search(
-            inner,
-            query,
-            Some("EgWKAQIIAWoQEAMQBBAJEAoQBRAREBAQFQ%3D%3D"),
-        )
-        .await?;
+        let result = Self::search(inner, query, Some(Self::FILTER_SONG)).await?;
 
         let mut songs = Vec::new();
         for item in result.items {
@@ -1484,6 +1880,243 @@ impl YouTube {
             }
         }
         Ok(songs)
+    }
+
+    fn json_to_playlist_item(val: &Value) -> Option<OnlinePlaylistItem> {
+        if val.get("kind").and_then(|v| v.as_str()) != Some("playlist") {
+            return None;
+        }
+        serde_json::from_value::<OnlinePlaylistItem>(val.clone()).ok()
+    }
+
+    fn json_to_track_item(val: &Value, force_video: bool) -> Option<SongItem> {
+        if val.get("videoId").is_none() {
+            return None;
+        }
+        let mut song = serde_json::from_value::<SongItem>(val.clone()).ok()?;
+        let vid = song.video_id.trim();
+        if vid.len() != 11 || vid.starts_with("MP") || vid.starts_with("UC") || vid.starts_with("VL") {
+            return None;
+        }
+        if force_video {
+            song.is_video_song = true;
+            song.source = Some("yt_video".to_string());
+        } else if song.source.is_none() {
+            song.source = Some(if song.is_video_song { "yt_video" } else { "ytm_song" }.to_string());
+        }
+        Some(song)
+    }
+
+    pub async fn search_filtered(
+        inner: &InnerTube,
+        query: &str,
+        filter: &str,
+    ) -> Result<MultiSearchResponse, String> {
+        let trimmed = query.trim();
+        let filter_norm = match filter.trim().to_lowercase().as_str() {
+            "songs" | "song" => "songs",
+            "videos" | "video" | "mix" => "videos",
+            "playlists" | "playlist" => "playlists",
+            _ => "all",
+        }
+        .to_string();
+
+        if trimmed.is_empty() {
+            return Ok(MultiSearchResponse {
+                filter: filter_norm,
+                top_results: vec![],
+                songs: vec![],
+                videos: vec![],
+                playlists: vec![],
+                continuation: None,
+            });
+        }
+
+        let mut top_results: Vec<Value> = Vec::new();
+        let mut seen_top = HashSet::new();
+        let mut songs: Vec<SongItem> = Vec::new();
+        let mut seen_songs = HashSet::new();
+        let mut videos: Vec<SongItem> = Vec::new();
+        let mut seen_videos = HashSet::new();
+        let mut playlists: Vec<OnlinePlaylistItem> = Vec::new();
+        let mut seen_playlists = HashSet::new();
+        let mut continuation: Option<String> = None;
+
+        match filter_norm.as_str() {
+            "all" => {
+                let raw = inner
+                    .search(&YouTubeClient::web_remix(), Some(trimmed), None, None)
+                    .await?;
+                let sections = raw
+                    .pointer("/contents/tabbedSearchResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+
+                for section in &sections {
+                    if let Some(card) = section.get("musicCardShelfRenderer") {
+                        let card_artist = Self::parse_card_shelf_artist(card);
+                        if let Some(mut top) = Self::parse_card_shelf_top_item(card) {
+                            let id = top
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if top.get("kind").is_none() {
+                                let is_vid = top.get("isVideoSong").and_then(|v| v.as_bool()).unwrap_or(false);
+                                if let Some(obj) = top.as_object_mut() {
+                                    obj.insert("kind".into(), json!(if is_vid { "video" } else { "song" }));
+                                }
+                            }
+                            if !id.is_empty() && seen_top.insert(id) {
+                                top_results.push(top);
+                            }
+                        }
+                        if let Some(arr) = card.get("contents").and_then(|v| v.as_array()) {
+                            for entry in arr {
+                                if let Some(renderer) = entry.get("musicResponsiveListItemRenderer") {
+                                    if let Some(parsed) = Self::parse_responsive_list_item_with_fallback(
+                                        renderer,
+                                        card_artist.as_ref(),
+                                    ) {
+                                        if let Some(pl) = Self::json_to_playlist_item(&parsed) {
+                                            if seen_playlists.insert(pl.id.clone()) {
+                                                playlists.push(pl);
+                                            }
+                                        } else if let Some(song) = Self::json_to_track_item(&parsed, false) {
+                                            if song.is_video_song {
+                                                if seen_videos.insert(song.id.clone()) {
+                                                    videos.push(song);
+                                                }
+                                            } else if seen_songs.insert(song.id.clone()) {
+                                                songs.push(song);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(shelf) = section.get("musicShelfRenderer") {
+                        let shelf_title = shelf
+                            .pointer("/title/runs/0/text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+                        let shelf_is_video = shelf_title.contains("video");
+                        if let Some(arr) = shelf.get("contents").and_then(|v| v.as_array()) {
+                            for entry in arr {
+                                if let Some(renderer) = entry.get("musicResponsiveListItemRenderer") {
+                                    if let Some(parsed) = Self::parse_responsive_list_item(renderer) {
+                                        if let Some(pl) = Self::json_to_playlist_item(&parsed) {
+                                            if seen_playlists.insert(pl.id.clone()) {
+                                                playlists.push(pl);
+                                            }
+                                        } else if let Some(track) = Self::json_to_track_item(&parsed, shelf_is_video) {
+                                            if track.is_video_song || shelf_is_video {
+                                                if seen_videos.insert(track.id.clone()) {
+                                                    videos.push(track);
+                                                }
+                                            } else if seen_songs.insert(track.id.clone()) {
+                                                songs.push(track);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(arr) = section.pointer("/itemSectionRenderer/contents").and_then(|v| v.as_array()) {
+                        for entry in arr {
+                            if let Some(renderer) = entry.get("musicResponsiveListItemRenderer") {
+                                if let Some(parsed) = Self::parse_responsive_list_item(renderer) {
+                                    if let Some(pl) = Self::json_to_playlist_item(&parsed) {
+                                        if seen_playlists.insert(pl.id.clone()) {
+                                            playlists.push(pl);
+                                        }
+                                    } else if let Some(track) = Self::json_to_track_item(&parsed, false) {
+                                        if track.is_video_song {
+                                            if seen_videos.insert(track.id.clone()) {
+                                                videos.push(track);
+                                            }
+                                        } else if seen_songs.insert(track.id.clone()) {
+                                            songs.push(track);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "songs" => {
+                let res = Self::search(inner, trimmed, Some(Self::FILTER_SONG)).await?;
+                continuation = res.continuation;
+                for item in res.items {
+                    if let Some(mut song) = Self::json_to_track_item(&item, false) {
+                        song.is_video_song = false;
+                        song.source = Some("ytm_song".to_string());
+                        if seen_songs.insert(song.id.clone()) {
+                            songs.push(song);
+                        }
+                    }
+                }
+            }
+            "videos" => {
+                let res = Self::search(inner, trimmed, Some(Self::FILTER_VIDEO)).await?;
+                continuation = res.continuation;
+                for item in res.items {
+                    if let Some(video) = Self::json_to_track_item(&item, true) {
+                        if seen_videos.insert(video.id.clone()) {
+                            videos.push(video);
+                        }
+                    }
+                }
+                if videos.len() < 12 {
+                    if let Ok(yt_vids) = Self::search_youtube_videos(inner, trimmed).await {
+                        for v in yt_vids {
+                            if seen_videos.insert(v.id.clone()) {
+                                videos.push(v);
+                            }
+                        }
+                    }
+                }
+            }
+            "playlists" => {
+                let comm = Self::search(inner, trimmed, Some(Self::FILTER_COMMUNITY_PLAYLIST)).await?;
+                continuation = comm.continuation;
+                for item in comm.items {
+                    if let Some(pl) = Self::json_to_playlist_item(&item) {
+                        if seen_playlists.insert(pl.id.clone()) {
+                            playlists.push(pl);
+                        }
+                    }
+                }
+                if playlists.len() < 6 {
+                    if let Ok(feat) = Self::search(inner, trimmed, Some(Self::FILTER_FEATURED_PLAYLIST)).await {
+                        for item in feat.items {
+                            if let Some(pl) = Self::json_to_playlist_item(&item) {
+                                if seen_playlists.insert(pl.id.clone()) {
+                                    playlists.push(pl);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(MultiSearchResponse {
+            filter: filter_norm,
+            top_results,
+            songs,
+            videos,
+            playlists,
+            continuation,
+        })
     }
 
     fn join_runs_text(val: Option<&Value>) -> String {
@@ -1753,6 +2386,450 @@ impl YouTube {
             playlist,
             songs,
             continuation,
+        })
+    }
+
+    fn extract_continuation_token(val: &Value) -> Option<String> {
+        if let Some(tok) = val
+            .pointer("/continuations/0/nextContinuationData/continuation")
+            .and_then(|v| v.as_str())
+        {
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+        if let Some(arr) = val.get("contents").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(tok) = item
+                    .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                    .and_then(|v| v.as_str())
+                {
+                    if !tok.is_empty() {
+                        return Some(tok.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn find_web_playlist_renderer<'a>(val: &'a Value) -> Option<&'a Value> {
+        let tabs = val
+            .pointer("/contents/twoColumnBrowseResultsRenderer/tabs")
+            .and_then(|v| v.as_array())?;
+        for tab in tabs {
+            if let Some(sections) = tab
+                .pointer("/tabRenderer/content/sectionListRenderer/contents")
+                .and_then(|v| v.as_array())
+            {
+                for sec in sections {
+                    if let Some(items) = sec
+                        .pointer("/itemSectionRenderer/contents")
+                        .and_then(|v| v.as_array())
+                    {
+                        for it in items {
+                            if let Some(pvl) = it.get("playlistVideoListRenderer") {
+                                return Some(pvl);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_playlist_video_renderer(v: &Value) -> Option<SongItem> {
+        let vid = v.get("videoId")?.as_str()?.trim();
+        if vid.len() != 11 {
+            return None;
+        }
+        let title = Self::join_runs_text(v.get("title")).trim().to_string();
+        if title.is_empty() || title == "[Deleted video]" || title == "[Private video]" {
+            return None;
+        }
+        let owner = Self::join_runs_text(v.get("shortBylineText")).trim().to_string();
+        let dur_sec = v
+            .get("lengthSeconds")
+            .and_then(|s| s.as_str().and_then(|x| x.parse::<i64>().ok()).or_else(|| s.as_i64()));
+        let dur_text = Self::join_runs_text(v.get("lengthText")).trim().to_string();
+
+        Some(SongItem {
+            id: vid.to_string(),
+            video_id: vid.to_string(),
+            title,
+            artists: if owner.is_empty() {
+                vec![]
+            } else {
+                vec![Artist {
+                    name: owner.clone(),
+                    id: None,
+                }]
+            },
+            album: None,
+            duration: dur_sec.or_else(|| Self::parse_duration(Some(&dur_text))),
+            duration_text: if dur_text.is_empty() { None } else { Some(dur_text) },
+            music_video_type: Some("MUSIC_VIDEO_TYPE_UGC".to_string()),
+            is_video_song: true,
+            thumbnail: Some(format!("https://i.ytimg.com/vi/{vid}/mqdefault.jpg")),
+            explicit: false,
+            share_link: format!("https://www.youtube.com/watch?v={vid}"),
+            author: if owner.is_empty() { None } else { Some(owner) },
+            source: Some("yt_video".to_string()),
+        })
+    }
+
+    async fn browse_playlist_common(
+        inner: &InnerTube,
+        playlist_id: &str,
+        max_pages: usize,
+    ) -> Result<OnlinePlaylistDetail, String> {
+        let plain_id = playlist_id
+            .trim()
+            .strip_prefix("VL")
+            .unwrap_or(playlist_id.trim())
+            .to_string();
+        if plain_id.is_empty() {
+            return Err("Mã Playlist không hợp lệ.".to_string());
+        }
+        let browse_id = format!("VL{plain_id}");
+
+        let raw = inner
+            .browse(&YouTubeClient::web_remix(), Some(&browse_id), None, None, true)
+            .await?;
+
+        let base = raw.pointer(
+            "/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0",
+        );
+        let header = base.and_then(|b| {
+            b.get("musicResponsiveHeaderRenderer").or_else(|| {
+                b.pointer("/musicEditablePlaylistDetailHeaderRenderer/header/musicResponsiveHeaderRenderer")
+            })
+        });
+
+        let mut title = header
+            .and_then(|h| h.pointer("/title/runs/0/text"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("YouTube Playlist")
+            .to_string();
+        let mut author = header
+            .and_then(|h| h.pointer("/straplineTextOne/runs/0/text"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let description = header
+            .and_then(|h| h.pointer("/description/musicDescriptionShelfRenderer/description"))
+            .or_else(|| header.and_then(|h| h.get("description")))
+            .map(|d| Self::join_runs_text(Some(d)))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let song_count_text = header
+            .and_then(|h| h.get("secondSubtitle"))
+            .map(|s| Self::join_runs_text(Some(s)))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut thumbnail = {
+            let t = Self::extract_thumbnail_url(
+                header
+                    .and_then(|h| h.pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails"))
+                    .and_then(|v| v.as_array()),
+            );
+            if t.is_empty() { None } else { Some(t) }
+        };
+
+        let mut songs: Vec<SongItem> = Vec::new();
+        let mut seen = HashSet::new();
+
+        let push_song = |mut song: SongItem, seen: &mut HashSet<String>, out: &mut Vec<SongItem>| {
+            if song.video_id.len() != 11 || !seen.insert(song.video_id.clone()) {
+                return;
+            }
+            if song.thumbnail.as_deref().unwrap_or("").is_empty() {
+                song.thumbnail = Some(format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", song.video_id));
+            }
+            if song.duration_text.is_none() {
+                if let Some(d) = song.duration {
+                    song.duration_text = Some(Self::format_duration_sec(d));
+                }
+            }
+            out.push(song);
+        };
+
+        let shelf = raw
+            .pointer("/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicPlaylistShelfRenderer")
+            .or_else(|| base.and_then(|b| b.get("musicPlaylistShelfRenderer")))
+            .or_else(|| {
+                raw.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+                    .and_then(|arr| arr.as_array())
+                    .and_then(|arr| arr.iter().find_map(|c| c.get("musicPlaylistShelfRenderer")))
+            });
+
+        let mut next_cont = if let Some(sh) = shelf {
+            if let Some(contents) = sh.get("contents").and_then(|v| v.as_array()) {
+                for item in contents {
+                    if let Some(renderer) = item.get("musicResponsiveListItemRenderer") {
+                        if let Some(parsed) = Self::parse_responsive_list_item(renderer) {
+                            if parsed.get("artists").is_some() {
+                                if let Ok(song) = serde_json::from_value::<SongItem>(parsed) {
+                                    push_song(song, &mut seen, &mut songs);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Self::extract_continuation_token(sh)
+        } else {
+            None
+        };
+
+        let mut pages = 0usize;
+        while let Some(cont) = next_cont.take() {
+            if pages >= max_pages {
+                break;
+            }
+            pages += 1;
+            let Ok(cont_raw) = inner
+                .browse(&YouTubeClient::web_remix(), None, None, Some(&cont), true)
+                .await
+            else {
+                break;
+            };
+
+            let mut found_items = Vec::new();
+            let mut next_tok: Option<String> = None;
+
+            if let Some(cont_sections) = cont_raw
+                .pointer("/continuationContents/sectionListContinuation/contents")
+                .and_then(|v| v.as_array())
+            {
+                for sec in cont_sections {
+                    if let Some(arr) = sec.pointer("/musicPlaylistShelfRenderer/contents").and_then(|v| v.as_array()) {
+                        found_items.extend(arr.iter().cloned());
+                    }
+                    if next_tok.is_none() {
+                        next_tok = sec
+                            .get("musicPlaylistShelfRenderer")
+                            .and_then(Self::extract_continuation_token);
+                    }
+                }
+                if next_tok.is_none() {
+                    next_tok = cont_raw
+                        .pointer("/continuationContents/sectionListContinuation")
+                        .and_then(Self::extract_continuation_token);
+                }
+            }
+
+            if let Some(cont_shelf) = cont_raw.pointer("/continuationContents/musicPlaylistShelfContinuation") {
+                if let Some(arr) = cont_shelf.get("contents").and_then(|v| v.as_array()) {
+                    found_items.extend(arr.iter().cloned());
+                }
+                if next_tok.is_none() {
+                    next_tok = Self::extract_continuation_token(cont_shelf);
+                }
+            }
+
+            if let Some(actions) = cont_raw.get("onResponseReceivedActions").and_then(|v| v.as_array()) {
+                for act in actions {
+                    if let Some(items) = act
+                        .pointer("/appendContinuationItemsAction/continuationItems")
+                        .and_then(|v| v.as_array())
+                    {
+                        for it in items {
+                            if let Some(tok) = it
+                                .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                                .and_then(|v| v.as_str())
+                            {
+                                if !tok.is_empty() {
+                                    next_tok = Some(tok.to_string());
+                                }
+                            } else {
+                                found_items.push(it.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            if found_items.is_empty() {
+                break;
+            }
+            for item in found_items {
+                if let Some(renderer) = item.get("musicResponsiveListItemRenderer") {
+                    if let Some(parsed) = Self::parse_responsive_list_item(renderer) {
+                        if parsed.get("artists").is_some() {
+                            if let Ok(song) = serde_json::from_value::<SongItem>(parsed) {
+                                push_song(song, &mut seen, &mut songs);
+                            }
+                        }
+                    }
+                }
+            }
+            next_cont = next_tok;
+        }
+
+        // Fallback to standard YouTube WEB playlist browse if WEB_REMIX returned nothing
+        if songs.is_empty() {
+            if let Ok(web_raw) = inner
+                .browse(&YouTubeClient::web_youtube(), Some(&browse_id), None, None, true)
+                .await
+            {
+                if let Some(w_title) = web_raw
+                    .pointer("/header/playlistHeaderRenderer/title/simpleText")
+                    .or_else(|| web_raw.pointer("/metadata/playlistMetadataRenderer/title"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    title = w_title.to_string();
+                }
+                if author.is_none() {
+                    author = web_raw
+                        .pointer("/header/playlistHeaderRenderer/ownerText/runs/0/text")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                }
+
+                let mut web_cont: Option<String> = None;
+                if let Some(pvl) = Self::find_web_playlist_renderer(&web_raw) {
+                    if let Some(contents) = pvl.get("contents").and_then(|v| v.as_array()) {
+                        for it in contents {
+                            if let Some(pvr) = it.get("playlistVideoRenderer") {
+                                if let Some(song) = Self::parse_playlist_video_renderer(pvr) {
+                                    push_song(song, &mut seen, &mut songs);
+                                }
+                            } else if let Some(tok) = it
+                                .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                                .and_then(|v| v.as_str())
+                            {
+                                if !tok.is_empty() {
+                                    web_cont = Some(tok.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let mut web_pages = 0usize;
+                while let Some(cont) = web_cont.take() {
+                    if web_pages >= max_pages {
+                        break;
+                    }
+                    web_pages += 1;
+                    let Ok(cont_raw) = inner
+                        .browse(&YouTubeClient::web_youtube(), None, None, Some(&cont), true)
+                        .await
+                    else {
+                        break;
+                    };
+                    let mut next_tok: Option<String> = None;
+                    if let Some(actions) = cont_raw.get("onResponseReceivedActions").and_then(|v| v.as_array()) {
+                        for act in actions {
+                            if let Some(items) = act
+                                .pointer("/appendContinuationItemsAction/continuationItems")
+                                .and_then(|v| v.as_array())
+                            {
+                                for it in items {
+                                    if let Some(pvr) = it.get("playlistVideoRenderer") {
+                                        if let Some(song) = Self::parse_playlist_video_renderer(pvr) {
+                                            push_song(song, &mut seen, &mut songs);
+                                        }
+                                    } else if let Some(tok) = it
+                                        .pointer("/continuationItemRenderer/continuationEndpoint/continuationCommand/token")
+                                        .and_then(|v| v.as_str())
+                                    {
+                                        if !tok.is_empty() {
+                                            next_tok = Some(tok.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    web_cont = next_tok;
+                }
+            }
+        }
+
+        if thumbnail.is_none() {
+            thumbnail = songs.first().and_then(|t| t.thumbnail.clone());
+        }
+        if songs.is_empty() {
+            return Err("Không tìm thấy bài hát nào trong Playlist YouTube này (hoặc Playlist đang ở chế độ riêng tư).".to_string());
+        }
+
+        let song_count = songs.len();
+        let total_duration_sec: i64 = songs.iter().filter_map(|s| s.duration).filter(|&d| d > 0).sum();
+        let share_link = format!("https://music.youtube.com/playlist?list={plain_id}");
+
+        Ok(OnlinePlaylistDetail {
+            id: plain_id,
+            browse_id,
+            title,
+            author,
+            description,
+            thumbnail,
+            song_count,
+            song_count_text,
+            total_duration_sec,
+            songs,
+            share_link,
+        })
+    }
+
+    pub async fn get_online_playlist(
+        inner: &InnerTube,
+        browse_id: &str,
+    ) -> Result<OnlinePlaylistDetail, String> {
+        Self::browse_playlist_common(inner, browse_id, 25).await
+    }
+
+    pub async fn get_playlist_full(
+        inner: &InnerTube,
+        playlist_id: &str,
+    ) -> Result<ParsedImport, String> {
+        let detail = Self::browse_playlist_common(inner, playlist_id, 30).await?;
+        let tracks: Vec<ImportedTrack> = detail
+            .songs
+            .into_iter()
+            .map(|song| {
+                let artist_str = song
+                    .artists
+                    .iter()
+                    .map(|a| a.name.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let final_artist = if !artist_str.is_empty() {
+                    artist_str
+                } else {
+                    song.author.clone().unwrap_or_default()
+                };
+                ImportedTrack {
+                    title: song.title,
+                    artist: final_artist,
+                    album: song.album.map(|a| a.name),
+                    duration_ms: song.duration.map(|d| d * 1000),
+                    source_id: Some(format!("yt:{}", song.video_id)),
+                    thumbnail_url: Some(format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", song.video_id)),
+                    added_at_ms: None,
+                }
+            })
+            .collect();
+        let total = tracks.len();
+        Ok(ParsedImport {
+            import_type: "playlist".to_string(),
+            id: detail.id,
+            title: detail.title,
+            subtitle: detail.author,
+            cover_url: detail.thumbnail,
+            tracks,
+            total,
+            source_url: Some(detail.share_link),
+            platform: Some("youtube".to_string()),
         })
     }
 }

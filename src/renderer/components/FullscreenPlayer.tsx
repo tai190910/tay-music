@@ -1,6 +1,6 @@
 // src/renderer/components/FullscreenPlayer.tsx
 
-import React, { useEffect, useRef, useCallback } from "react";
+import React, { useEffect, useRef, useCallback, useState } from "react";
 import {
   X,
   Play,
@@ -21,12 +21,17 @@ import {
   MoreHorizontal,
   Plus,
   Infinity as InfinityIcon,
+  SlidersHorizontal,
+  Activity,
+  BarChart2,
 } from "lucide-react";
 import { usePlayer } from "../context/PlayerContext.tsx";
 import { LyricsView } from "./LyricsView.tsx";
 import { TrackThumbnail } from "./TrackThumbnail.tsx";
 import { DownloadButton } from "./DownloadButton.tsx";
+import { AudioVisualizer } from "./AudioVisualizer.tsx";
 import { usePlaylistPicker } from "./PlaylistPickerPopover.tsx";
+import { AudioDeviceIcon, AudioOutputPopover } from "./AudioOutputPopover.tsx";
 
 function formatSec(sec: number): string {
   if (isNaN(sec) || sec < 0) return "0:00";
@@ -35,7 +40,11 @@ function formatSec(sec: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
-export const FullscreenPlayer: React.FC = () => {
+interface FullscreenPlayerProps {
+  onOpenAudioFx?: () => void;
+}
+
+export const FullscreenPlayer: React.FC<FullscreenPlayerProps> = ({ onOpenAudioFx }) => {
   const {
     audioRef,
     activeDeck,
@@ -70,12 +79,20 @@ export const FullscreenPlayer: React.FC = () => {
     toggleLikeCurrent,
     playSong,
     openQuickSwitch,
+    getAnalyserNode,
+    audioFx,
+    selectedOutputDeviceId,
+    selectedOutputDeviceLabel,
+    selectedOutputDeviceKind,
   } = usePlayer();
   const { openPlaylistPicker } = usePlaylistPicker();
 
   const curTimeTextRef = useRef<HTMLSpanElement | null>(null);
   const progressFillRef = useRef<HTMLDivElement | null>(null);
   const rangeInputRef = useRef<HTMLInputElement | null>(null);
+  const outputBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [isOutputOpen, setIsOutputOpen] = useState(false);
+  const [outputAnchorRect, setOutputAnchorRect] = useState<DOMRect | null>(null);
   const isDraggingRef = useRef<boolean>(false);
 
   const syncProgress = useCallback(
@@ -195,6 +212,59 @@ export const FullscreenPlayer: React.FC = () => {
           )}
         </button>
 
+        <button
+          type="button"
+          onClick={() => updateSettings({ visualizerEnabled: !settings.visualizerEnabled })}
+          title={settings.visualizerEnabled ? "Tắt Live Visualizer" : "Bật Live Visualizer"}
+          aria-label="Live Audio Visualizer"
+          className={`px-3 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 transition-all cursor-pointer ${
+            settings.visualizerEnabled
+              ? "bg-white/[0.16] text-white"
+              : "bg-white/[0.06] text-white/60 hover:text-white hover:bg-white/[0.10]"
+          }`}
+        >
+          <Activity className="w-3.5 h-3.5" />
+          <span>Visualizer</span>
+        </button>
+
+        {onOpenAudioFx && (
+          <button
+            type="button"
+            onClick={onOpenAudioFx}
+            title="Audio FX Lab"
+            aria-label="Mở Audio FX Lab"
+            className={`px-3 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 transition-all cursor-pointer ${
+              !audioFx.bypass &&
+              (audioFx.eq.enabled ||
+                audioFx.colour.enabled ||
+                audioFx.reverb.enabled ||
+                audioFx.spatial8d.enabled)
+                ? "bg-emerald-500/20 text-emerald-200 border border-emerald-400/35"
+                : "bg-white/[0.06] text-white/60 hover:text-white hover:bg-white/[0.10]"
+            }`}
+          >
+            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <span>FX Lab</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={() =>
+            window.dispatchEvent(
+              new CustomEvent("tay-open-sound-analyzer", {
+                detail: { song: currentSong },
+              }),
+            )
+          }
+          title="Phân tích phổ tần file nhạc (Spectrogram)"
+          aria-label="Phân tích phổ tần"
+          className="px-3 py-1.5 rounded-full text-xs font-medium flex items-center gap-1.5 transition-all cursor-pointer bg-white/[0.06] text-white/65 hover:text-sky-200 hover:bg-sky-500/20"
+        >
+          <BarChart2 className="w-3.5 h-3.5" />
+          <span>Phổ tần</span>
+        </button>
+
         {currentSong && (
           <button
             type="button"
@@ -229,8 +299,21 @@ export const FullscreenPlayer: React.FC = () => {
               videoId={currentSong ? currentSong.videoId || currentSong.id : null}
               alt={currentSong?.title || "Tày Music"}
               iconSize="xl"
-              className="aspect-square w-full rounded-[22px] bg-white/[0.06] border border-white/[0.10] shadow-[0_24px_60px_rgba(0,0,0,0.65)] mb-6"
+              className="aspect-square w-full rounded-[22px] bg-white/[0.06] border border-white/[0.10] shadow-[0_24px_60px_rgba(0,0,0,0.65)] mb-4"
             />
+
+            {/* Optional Live Audio Visualizer */}
+            {settings.visualizerEnabled && (
+              <div className="mb-3 px-2.5 py-1.5 rounded-xl bg-black/25 border border-white/[0.07] h-10">
+                <AudioVisualizer
+                  analyser={getAnalyserNode()}
+                  isPlaying={isPlaying}
+                  accentRgb={accentColor.rgb}
+                  variant="fullscreen"
+                  className="h-full"
+                />
+              </div>
+            )}
 
             {/* Title, Artist & Like */}
             <div className="flex items-start justify-between gap-3 mb-4">
@@ -409,7 +492,35 @@ export const FullscreenPlayer: React.FC = () => {
                 onChange={(e) => setVolume(parseFloat(e.target.value))}
                 className="flex-1 h-1.5 bg-white/20 rounded-full appearance-none cursor-pointer accent-white"
               />
+              <button
+                ref={outputBtnRef}
+                type="button"
+                onClick={() => {
+                  if (outputBtnRef.current) {
+                    setOutputAnchorRect(outputBtnRef.current.getBoundingClientRect());
+                  }
+                  setIsOutputOpen((prev) => !prev);
+                }}
+                title={
+                  selectedOutputDeviceId
+                    ? `Thiết bị phát: ${selectedOutputDeviceLabel}`
+                    : "Chọn thiết bị phát âm thanh"
+                }
+                aria-label="Chọn thiết bị phát âm thanh"
+                className={`p-1.5 rounded-full transition-colors cursor-pointer ${
+                  selectedOutputDeviceId
+                    ? "bg-sky-500/20 text-sky-300"
+                    : "text-white/60 hover:text-white hover:bg-white/[0.10]"
+                }`}
+              >
+                <AudioDeviceIcon kind={selectedOutputDeviceKind} className="w-4 h-4" />
+              </button>
             </div>
+            <AudioOutputPopover
+              isOpen={isOutputOpen}
+              anchorRect={outputAnchorRect}
+              onClose={() => setIsOutputOpen(false)}
+            />
           </div>
         </div>
 

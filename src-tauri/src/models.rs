@@ -195,6 +195,19 @@ pub struct ParsedImport {
     pub total: usize,
     #[serde(default)]
     pub source_url: Option<String>,
+    #[serde(default)]
+    pub platform: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalFileRecord {
+    pub song_id: String,
+    pub file_path: String,
+    pub mime_type: String,
+    pub cover_path: Option<String>,
+    pub file_size: u64,
+    pub imported_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -364,4 +377,151 @@ pub struct BackupImportResult {
     pub playlists_restored: usize,
     #[serde(default)]
     pub frontend_settings: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistTransition {
+    pub playlist_id: String,
+    pub from_track_id: String,
+    pub to_track_id: String,
+    pub fade_out_before_end_sec: f64,
+    pub entry_offset_sec: f64,
+    pub overlap_sec: f64,
+    pub curve: String,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewrapTrackStat {
+    pub song_id: String,
+    pub title: String,
+    pub artists: Vec<Artist>,
+    #[serde(default)]
+    pub thumbnail_url: Option<String>,
+    pub play_count: i64,
+    pub listen_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewrapArtistStat {
+    pub name: String,
+    pub play_count: i64,
+    pub listen_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewrapSample {
+    pub title: String,
+    pub artist: String,
+    pub listen_secs: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RewrapStats {
+    pub total_listen_secs: i64,
+    pub total_plays: i64,
+    pub unique_songs: i64,
+    pub top_tracks: Vec<RewrapTrackStat>,
+    pub top_artists: Vec<RewrapArtistStat>,
+    pub samples: Vec<RewrapSample>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingLyricsWindowState {
+    pub visible: bool,
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FloatingLyricsPayload {
+    pub current_line: String,
+    pub next_line: String,
+    pub song_title: String,
+    pub song_artist: String,
+    pub is_playing: bool,
+    pub has_song: bool,
+    pub font_family: String,
+    pub font_size: f64,
+    pub inactive_opacity: f64,
+    pub active_glow: bool,
+    #[serde(default)]
+    pub accent_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioFileAnalysis {
+    pub file_path: String,
+    pub file_name: String,
+    pub codec: String,
+    pub bitrate_kbps: u32,
+    pub sample_rate_hz: u32,
+    pub channels: u16,
+    pub bit_depth: Option<u8>,
+    pub duration_sec: f64,
+    pub file_size_bytes: u64,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub cutoff_hz: u32,
+    pub verdict: String, // "authentic" | "upscaled" | "borderline"
+    pub verdict_detail: String,
+    pub spectrogram_cols: u16,
+    pub spectrogram_rows: u16,
+    pub spectrogram_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlinePlaylistItem {
+    pub id: String,
+    pub browse_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_count_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    pub share_link: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiSearchResponse {
+    pub filter: String, // "all" | "songs" | "videos" | "playlists"
+    pub top_results: Vec<Value>,
+    pub songs: Vec<SongItem>,
+    pub videos: Vec<SongItem>,
+    pub playlists: Vec<OnlinePlaylistItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlinePlaylistDetail {
+    pub id: String,
+    pub browse_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
+    pub song_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub song_count_text: Option<String>,
+    pub total_duration_sec: i64,
+    pub songs: Vec<SongItem>,
+    pub share_link: String,
 }

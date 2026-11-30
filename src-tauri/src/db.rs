@@ -1,6 +1,10 @@
-use crate::models::{Artist, BackupImportResult, DbHistoryEvent, DbLyricsCache, DbPlaylist, DbSong};
+use crate::models::{
+    Artist, BackupImportResult, DbHistoryEvent, DbLyricsCache, DbPlaylist, DbSong, LocalFileRecord,
+    PlaylistTransition, RewrapArtistStat, RewrapSample, RewrapStats, RewrapTrackStat,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,6 +78,29 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL,
   updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS local_files (
+  song_id TEXT PRIMARY KEY,
+  file_path TEXT NOT NULL,
+  mime_type TEXT NOT NULL,
+  cover_path TEXT,
+  file_size INTEGER DEFAULT 0,
+  imported_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS playlist_transitions (
+  playlist_id TEXT NOT NULL REFERENCES playlist(id) ON DELETE CASCADE,
+  from_track_id TEXT NOT NULL,
+  to_track_id TEXT NOT NULL,
+  fade_out_before_end_sec REAL NOT NULL DEFAULT 8.0,
+  entry_offset_sec REAL NOT NULL DEFAULT 0.0,
+  overlap_sec REAL NOT NULL DEFAULT 6.0,
+  curve TEXT NOT NULL DEFAULT 'equal-power',
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (playlist_id, from_track_id, to_track_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pt_playlist ON playlist_transitions(playlist_id);
 "#;
 
 pub fn now_ms() -> i64 {
@@ -886,26 +913,36 @@ impl MochyDatabase {
             }));
         }
 
-        // 3. Safe non-sensitive sync settings
+        // 3. Playlist pair transitions (no credentials/secrets)
+        let transitions = Self::get_all_playlist_transitions_inner(&conn)?;
+
+        // 4. Safe non-sensitive sync settings (strict allowlist only; NEVER export cookies/tokens)
         let read_opt_setting = |k: &str| -> Option<String> {
+            if Self::is_sensitive_backup_key(k) {
+                return None;
+            }
             conn.query_row("SELECT value FROM settings WHERE key = ?1", params![k], |r| r.get(0))
                 .optional()
                 .ok()
                 .flatten()
+                .filter(|v: &String| !Self::looks_like_sensitive_value(v))
         };
         let db_settings = json!({
             "spotify_auto_sync": read_opt_setting("spotify_auto_sync"),
             "spotify_sync_playlists": read_opt_setting("spotify_sync_playlists"),
         });
 
+        let sanitized_frontend = frontend_settings.map(Self::sanitize_backup_value);
+
         Ok(json!({
-            "version": 1,
+            "version": 2,
             "app": "Tày Music",
             "exportedAt": now_ms(),
             "songs": songs,
             "playlists": playlists_out,
+            "playlistTransitions": transitions,
             "dbSettings": db_settings,
-            "frontendSettings": frontend_settings,
+            "frontendSettings": sanitized_frontend,
         }))
     }
 
@@ -921,6 +958,7 @@ impl MochyDatabase {
         let mut songs_restored = 0usize;
         let mut liked_restored = 0usize;
         let mut playlists_restored = 0usize;
+        let mut playlist_id_map: HashMap<String, String> = HashMap::new();
 
         if let Some(songs_arr) = obj.get("songs").and_then(|v| v.as_array()) {
             for song_val in songs_arr {
@@ -968,6 +1006,10 @@ impl MochyDatabase {
                     self.create_playlist(name, desc, thumb, browse_id)?
                 };
 
+                if let Some(old_id) = src_id {
+                    playlist_id_map.insert(old_id.to_string(), target_pl.id.clone());
+                }
+
                 playlists_restored += 1;
                 if let Some(song_ids) = pl_val.get("songIds").and_then(|v| v.as_array()) {
                     for sid_val in song_ids {
@@ -975,6 +1017,17 @@ impl MochyDatabase {
                             let _ = self.add_song_to_playlist(&target_pl.id, sid, None);
                         }
                     }
+                }
+            }
+        }
+
+        if let Some(tr_arr) = obj.get("playlistTransitions").and_then(|v| v.as_array()) {
+            for tr_val in tr_arr {
+                if let Ok(mut tr) = serde_json::from_value::<PlaylistTransition>(tr_val.clone()) {
+                    if let Some(mapped) = playlist_id_map.get(&tr.playlist_id) {
+                        tr.playlist_id = mapped.clone();
+                    }
+                    let _ = self.upsert_playlist_transition(&tr);
                 }
             }
         }
@@ -990,13 +1043,415 @@ impl MochyDatabase {
         let frontend_settings = obj
             .get("frontendSettings")
             .filter(|v| !v.is_null())
-            .cloned();
+            .cloned()
+            .map(Self::sanitize_backup_value);
 
         Ok(BackupImportResult {
             songs_restored,
             liked_restored,
             playlists_restored,
             frontend_settings,
+        })
+    }
+
+    pub fn upsert_local_file(&self, rec: &LocalFileRecord) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            r#"
+            INSERT INTO local_files (song_id, file_path, mime_type, cover_path, file_size, imported_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(song_id) DO UPDATE SET
+                file_path = excluded.file_path,
+                mime_type = excluded.mime_type,
+                cover_path = COALESCE(excluded.cover_path, local_files.cover_path),
+                file_size = excluded.file_size,
+                imported_at = excluded.imported_at
+            "#,
+            params![
+                rec.song_id,
+                rec.file_path,
+                rec.mime_type,
+                rec.cover_path,
+                rec.file_size as i64,
+                rec.imported_at
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn get_local_file(&self, song_id: &str) -> Result<Option<LocalFileRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.query_row(
+            "SELECT song_id, file_path, mime_type, cover_path, file_size, imported_at FROM local_files WHERE song_id = ?1",
+            params![song_id],
+            |row| {
+                Ok(LocalFileRecord {
+                    song_id: row.get("song_id")?,
+                    file_path: row.get("file_path")?,
+                    mime_type: row.get("mime_type")?,
+                    cover_path: row.get("cover_path")?,
+                    file_size: row.get::<_, i64>("file_size")?.max(0) as u64,
+                    imported_at: row.get("imported_at")?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+    }
+
+    pub fn is_sensitive_backup_key(key: &str) -> bool {
+        let lower = key.to_ascii_lowercase();
+        const SENSITIVE_PATTERNS: [&str; 17] = [
+            "cookie",
+            "token",
+            "secret",
+            "api_key",
+            "apikey",
+            "auth",
+            "sapisid",
+            "sp_dc",
+            "password",
+            "passwd",
+            "credential",
+            "bearer",
+            "session",
+            "private_key",
+            "privatekey",
+            "yt_account",
+            "spotify_account",
+        ];
+        if SENSITIVE_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+            return true;
+        }
+        lower.contains("visitordata") || lower.contains("visitor_data") || lower.contains("youtube_account")
+    }
+
+    fn looks_like_sensitive_value(s: &str) -> bool {
+        s.contains("SAPISID=")
+            || s.contains("__Secure-3PAPISID=")
+            || s.contains("HSID=")
+            || s.contains("sp_dc=")
+            || s.contains("Bearer ")
+            || s.contains("SAPISIDHASH ")
+    }
+
+    pub fn sanitize_backup_value(val: Value) -> Value {
+        match val {
+            Value::Object(map) => {
+                let mut clean = serde_json::Map::new();
+                for (k, v) in map {
+                    if Self::is_sensitive_backup_key(&k) {
+                        continue;
+                    }
+                    if let Value::String(ref s) = v {
+                        if Self::looks_like_sensitive_value(s) {
+                            continue;
+                        }
+                    }
+                    clean.insert(k, Self::sanitize_backup_value(v));
+                }
+                Value::Object(clean)
+            }
+            Value::Array(arr) => {
+                Value::Array(arr.into_iter().map(Self::sanitize_backup_value).collect())
+            }
+            other => other,
+        }
+    }
+
+    fn normalize_transition_curve(raw: &str) -> String {
+        match raw.trim() {
+            "slow-lofi" | "fast-cut" | "linear" => raw.trim().to_string(),
+            _ => "equal-power".to_string(),
+        }
+    }
+
+    fn map_row_to_transition(row: &rusqlite::Row<'_>) -> rusqlite::Result<PlaylistTransition> {
+        Ok(PlaylistTransition {
+            playlist_id: row.get("playlist_id")?,
+            from_track_id: row.get("from_track_id")?,
+            to_track_id: row.get("to_track_id")?,
+            fade_out_before_end_sec: row.get("fade_out_before_end_sec")?,
+            entry_offset_sec: row.get("entry_offset_sec")?,
+            overlap_sec: row.get("overlap_sec")?,
+            curve: row.get("curve")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+
+    fn get_all_playlist_transitions_inner(
+        conn: &Connection,
+    ) -> Result<Vec<PlaylistTransition>, String> {
+        let mut stmt = conn
+            .prepare("SELECT * FROM playlist_transitions ORDER BY updated_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], Self::map_row_to_transition)
+            .map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn get_playlist_transitions(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Vec<PlaylistTransition>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT * FROM playlist_transitions WHERE playlist_id = ?1 ORDER BY updated_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![playlist_id], Self::map_row_to_transition)
+            .map_err(|e| e.to_string())?;
+        let mut list = Vec::new();
+        for r in rows {
+            list.push(r.map_err(|e| e.to_string())?);
+        }
+        Ok(list)
+    }
+
+    pub fn upsert_playlist_transition(
+        &self,
+        t: &PlaylistTransition,
+    ) -> Result<PlaylistTransition, String> {
+        let playlist_id = t.playlist_id.trim().to_string();
+        let from_track_id = t.from_track_id.trim().to_string();
+        let to_track_id = t.to_track_id.trim().to_string();
+        if playlist_id.is_empty() || from_track_id.is_empty() || to_track_id.is_empty() {
+            return Err("Thiếu thông tin playlist hoặc ID bài hát.".to_string());
+        }
+
+        let fade_out = t.fade_out_before_end_sec.clamp(1.0, 30.0);
+        let entry_offset = t.entry_offset_sec.clamp(0.0, 120.0);
+        let overlap = t.overlap_sec.clamp(0.5, 15.0);
+        let curve = Self::normalize_transition_curve(&t.curve);
+        let now = now_ms();
+
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            r#"
+            INSERT INTO playlist_transitions (
+                playlist_id, from_track_id, to_track_id,
+                fade_out_before_end_sec, entry_offset_sec, overlap_sec, curve, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            ON CONFLICT(playlist_id, from_track_id, to_track_id) DO UPDATE SET
+                fade_out_before_end_sec = excluded.fade_out_before_end_sec,
+                entry_offset_sec = excluded.entry_offset_sec,
+                overlap_sec = excluded.overlap_sec,
+                curve = excluded.curve,
+                updated_at = excluded.updated_at
+            "#,
+            params![
+                playlist_id,
+                from_track_id,
+                to_track_id,
+                fade_out,
+                entry_offset,
+                overlap,
+                curve,
+                now
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+
+        Ok(PlaylistTransition {
+            playlist_id,
+            from_track_id,
+            to_track_id,
+            fade_out_before_end_sec: fade_out,
+            entry_offset_sec: entry_offset,
+            overlap_sec: overlap,
+            curve,
+            updated_at: now,
+        })
+    }
+
+    pub fn delete_playlist_transition(
+        &self,
+        playlist_id: &str,
+        from_track_id: &str,
+        to_track_id: &str,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM playlist_transitions WHERE playlist_id = ?1 AND from_track_id = ?2 AND to_track_id = ?3",
+                params![playlist_id, from_track_id, to_track_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(deleted > 0)
+    }
+
+    pub fn get_rewrap_stats(&self) -> Result<RewrapStats, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        let (mut total_listen_secs, total_plays, unique_songs): (i64, i64, i64) = conn
+            .query_row(
+                r#"
+                SELECT
+                  COALESCE(SUM(CASE
+                    WHEN e.play_time > 0 THEN e.play_time
+                    WHEN s.duration > 0 THEN s.duration
+                    ELSE 0
+                  END), 0),
+                  COUNT(*),
+                  COUNT(DISTINCT e.song_id)
+                FROM event e
+                LEFT JOIN song s ON e.song_id = s.id
+                "#,
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+
+        if total_plays == 0 {
+            let fallback_time: i64 = conn
+                .query_row("SELECT COALESCE(SUM(total_play_time), 0) FROM song", [], |r| {
+                    r.get(0)
+                })
+                .unwrap_or(0);
+            if fallback_time > 0 {
+                total_listen_secs = fallback_time;
+            }
+        }
+
+        let mut stmt = conn
+            .prepare(
+                r#"
+                SELECT
+                  e.song_id,
+                  COALESCE(s.title, 'Bài hát đã lưu') AS title,
+                  COALESCE(s.artists, '[]') AS artists_raw,
+                  s.thumbnail_url,
+                  COUNT(*) AS play_count,
+                  COALESCE(SUM(CASE
+                    WHEN e.play_time > 0 THEN e.play_time
+                    WHEN s.duration > 0 THEN s.duration
+                    ELSE 0
+                  END), 0) AS listen_secs
+                FROM event e
+                LEFT JOIN song s ON e.song_id = s.id
+                GROUP BY e.song_id
+                ORDER BY play_count DESC, listen_secs DESC
+                "#,
+            )
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let song_id: String = row.get(0)?;
+                let title: String = row.get(1)?;
+                let artists_raw: String = row.get(2)?;
+                let raw_thumb: Option<String> = row.get(3)?;
+                let play_count: i64 = row.get(4)?;
+                let listen_secs: i64 = row.get(5)?;
+                Ok((song_id, title, artists_raw, raw_thumb, play_count, listen_secs))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut top_tracks: Vec<RewrapTrackStat> = Vec::new();
+        let mut artist_agg: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut samples: Vec<RewrapSample> = Vec::new();
+
+        for r in rows {
+            let (song_id, title, artists_raw, raw_thumb, play_count, listen_secs) =
+                r.map_err(|e| e.to_string())?;
+
+            let artists: Vec<Artist> = serde_json::from_str(&artists_raw).unwrap_or_else(|_| {
+                if artists_raw.trim().is_empty() {
+                    vec![]
+                } else {
+                    vec![Artist {
+                        name: artists_raw.clone(),
+                        id: None,
+                    }]
+                }
+            });
+
+            let is_yt_vid = song_id.len() == 11
+                && !song_id.starts_with("sc:")
+                && !song_id.starts_with("LP_")
+                && !song_id.starts_with("VL")
+                && !song_id.starts_with("UC")
+                && song_id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            let thumbnail_url = match raw_thumb {
+                Some(ref u)
+                    if is_yt_vid
+                        && (u.contains("googleusercontent.com") || u.contains("ggpht.com")) =>
+                {
+                    Some(format!("https://i.ytimg.com/vi/{song_id}/mqdefault.jpg"))
+                }
+                None if is_yt_vid => Some(format!("https://i.ytimg.com/vi/{song_id}/mqdefault.jpg")),
+                other => other,
+            };
+
+            let primary_artist = artists
+                .first()
+                .map(|a| a.name.trim().to_string())
+                .unwrap_or_default();
+
+            for a in &artists {
+                let clean_name = a.name.trim();
+                let lower = clean_name.to_ascii_lowercase();
+                if clean_name.is_empty() || lower == "unknown" || lower == "nghệ sĩ chưa rõ" {
+                    continue;
+                }
+                let entry = artist_agg.entry(clean_name.to_string()).or_insert((0, 0));
+                entry.0 += play_count;
+                entry.1 += listen_secs;
+            }
+
+            if samples.len() < 300 {
+                samples.push(RewrapSample {
+                    title: title.clone(),
+                    artist: primary_artist,
+                    listen_secs,
+                });
+            }
+
+            if top_tracks.len() < 5 {
+                top_tracks.push(RewrapTrackStat {
+                    song_id,
+                    title,
+                    artists,
+                    thumbnail_url,
+                    play_count,
+                    listen_secs,
+                });
+            }
+        }
+
+        let mut top_artists: Vec<RewrapArtistStat> = artist_agg
+            .into_iter()
+            .map(|(name, (play_count, listen_secs))| RewrapArtistStat {
+                name,
+                play_count,
+                listen_secs,
+            })
+            .collect();
+        top_artists.sort_by(|a, b| {
+            b.listen_secs
+                .cmp(&a.listen_secs)
+                .then_with(|| b.play_count.cmp(&a.play_count))
+        });
+        top_artists.truncate(5);
+
+        Ok(RewrapStats {
+            total_listen_secs,
+            total_plays,
+            unique_songs,
+            top_tracks,
+            top_artists,
+            samples,
         })
     }
 }

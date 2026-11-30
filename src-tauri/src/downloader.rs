@@ -95,6 +95,10 @@ impl DownloadManager {
         self.downloads_dir.clone()
     }
 
+    pub fn app_data_dir(&self) -> &Path {
+        &self.app_data_dir
+    }
+
     /// Create `.meta/` inside `downloads_dir` and mark it hidden on Windows
     /// so users see only clean `.mp3` files in Windows Explorer.
     pub fn ensure_meta_dir(downloads_dir: &Path) -> Result<PathBuf, String> {
@@ -1126,7 +1130,7 @@ impl DownloadManager {
         &self,
         app: &AppHandle,
         db: &MochyDatabase,
-        inner_tube: &InnerTube,
+        inner_tube: Arc<InnerTube>,
         http_client: &Client,
         proxy: &LocalStreamProxy,
         video_id: String,
@@ -1194,7 +1198,7 @@ impl DownloadManager {
         let playback = if soundcloud::is_soundcloud_id(&vid) {
             soundcloud::resolve_playback_data(http_client, &vid, proxy).await
         } else {
-            YTPlayerUtils::resolve_playback_data(inner_tube, &vid, q).await
+            YTPlayerUtils::resolve_playback_data(&inner_tube, &vid, q).await
         };
 
         let playback = match playback {
@@ -1239,6 +1243,7 @@ impl DownloadManager {
         let lyrics_task: Option<tokio::task::JoinHandle<Option<LyricsResult>>> =
             if initial_lrc.is_none() {
                 let lrc_client = http_client.clone();
+                let lrc_inner = Arc::clone(&inner_tube);
                 let lrc_title = title.clone();
                 let lrc_artist = artist.clone();
                 let lrc_vid = vid.clone();
@@ -1246,6 +1251,7 @@ impl DownloadManager {
                 Some(tokio::spawn(async move {
                     LyricsHelper::get_lyrics(
                         &lrc_client,
+                        Some(&lrc_inner),
                         &lrc_title,
                         &lrc_artist,
                         lrc_dur,
@@ -1630,6 +1636,31 @@ impl DownloadManager {
         None
     }
 
+    pub async fn save_local_lyrics_if_downloaded(
+        &self,
+        video_id: &str,
+        lyrics: &str,
+    ) -> Result<(), String> {
+        let vid = video_id.trim();
+        if vid.is_empty() || lyrics.trim().is_empty() {
+            return Ok(());
+        }
+        let dir = self.downloads_dir.read().await.clone();
+        let mut idx_guard = self.index.write().await;
+        let Some(entry) = idx_guard.get_mut(vid) else {
+            return Ok(());
+        };
+        let meta_dir = Self::ensure_meta_dir(&dir)?;
+        let stem = safe_track_stem(vid).ok_or_else(|| "Invalid track id".to_string())?;
+        let lf_name = format!("{stem}.lrc");
+        tokio::fs::write(meta_dir.join(&lf_name), lyrics.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        entry.lyrics_file = Some(format!("{META_DIR_NAME}/{lf_name}"));
+        Self::write_index_to_disk(&dir, &idx_guard)?;
+        Ok(())
+    }
+
     pub async fn get_storage_info(&self) -> StorageInfo {
         let dir = self.downloads_dir.read().await.clone();
         let guard = self.index.read().await;
@@ -1794,5 +1825,43 @@ impl DownloadManager {
         db.set_setting("downloads_dir", &new_dir.to_string_lossy())?;
 
         Ok(self.get_storage_info().await)
+    }
+
+    pub async fn resolve_audio_path_for_id(&self, video_id: &str) -> Option<PathBuf> {
+        let vid = video_id.trim();
+        if vid.is_empty() {
+            return None;
+        }
+        let dir = self.downloads_dir.read().await.clone();
+        let idx = self.index.read().await;
+        let entry = idx.get(vid)?;
+        Self::resolve_entry_audio_path(&dir, entry)
+    }
+
+    pub fn find_installed_ffmpeg(&self) -> Option<PathBuf> {
+        if let Some(sys) = Self::find_ffmpeg_in_path() {
+            return Some(sys);
+        }
+        let local_ffmpeg = self
+            .app_data_dir
+            .join("bin")
+            .join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        if Self::is_executable_ffmpeg(&local_ffmpeg) {
+            return Some(local_ffmpeg);
+        }
+        None
+    }
+
+    pub async fn ensure_ffmpeg_binary(
+        &self,
+        client: &Client,
+        app: &AppHandle,
+    ) -> Result<PathBuf, String> {
+        if let Some(existing) = self.find_installed_ffmpeg() {
+            return Ok(existing);
+        }
+        let dummy_cancel = AtomicBool::new(false);
+        self.ensure_ffmpeg(client, app, "__analyzer__", &dummy_cancel)
+            .await
     }
 }

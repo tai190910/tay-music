@@ -25,7 +25,7 @@ export const DownloadButton: React.FC<DownloadButtonProps> = ({
   } = usePlayer();
 
   const vid = (song.videoId || song.id || "").trim();
-  if (!vid) return null;
+  if (!vid || vid.startsWith("local:")) return null;
 
   const isDownloaded = Boolean(downloadedMap[vid]);
   const progress = downloadProgressMap[vid];

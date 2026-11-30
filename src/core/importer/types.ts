@@ -19,6 +19,7 @@ export interface ParsedImport {
   tracks: ImportedTrack[];
   total: number;
   sourceUrl?: string;
+  platform?: "youtube" | "spotify" | "apple_music" | "soundcloud" | "local" | string;
 }
 
 export interface SpotifyAccountInfo {
